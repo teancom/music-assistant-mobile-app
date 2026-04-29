@@ -19,10 +19,25 @@ data class ServerQueue(
     @SerialName("shuffle_enabled") val shuffleEnabled: Boolean = false,
     @SerialName("repeat_mode") val repeatMode: RepeatMode = RepeatMode.OFF,
     // @SerialName("dont_stop_the_music_enabled") val dontStopTheMusicEnabled: Boolean,
-    // @SerialName("current_index") val currentIndex: Int? = null,
+    @SerialName("current_index") val currentIndex: Int? = null,
     // @SerialName("index_in_buffer") val indexInBuffer: Int? = null,
     @SerialName("elapsed_time") val elapsedTime: Double? = null,
-    // @SerialName("elapsed_time_last_updated") val elapsedTimeLastUpdated: Double,
+    /**
+     * Server-side wall clock (Unix seconds, fractional) when [elapsedTime] was last
+     * recomputed. Always emitted on every queue payload (verified against MA schema
+     * v30). Used as the staleness signal: a queue event whose
+     * [elapsedTimeLastUpdated] is older than what we already have for the same
+     * [queueId] is a server replay and is dropped before it can clobber fresher
+     * client state. Defaulted to `0.0` only as a defensive fallback for the unlikely
+     * case of a server omission — the comparison gate treats `0.0 < anything > 0`
+     * as stale, which is the safe direction.
+     */
+    @SerialName("elapsed_time_last_updated") val elapsedTimeLastUpdated: Double = 0.0,
+    // `state` (idle/playing/paused/buffering) is intentionally not exposed here
+    // until our local `PlayerState` enum gains a `BUFFERING` case — kotlinx.serialization
+    // would otherwise throw on every queue payload while the player is buffering.
+    // Not on the critical path for the drive-feedback fixes; staleness gating uses
+    // `elapsedTimeLastUpdated` only.
     // @SerialName("state") val state: PlayerState,
     @SerialName("current_item") val currentItem: ServerQueueItem? = null,
     // @SerialName("next_item") val nextItem: QueueItem? = null,

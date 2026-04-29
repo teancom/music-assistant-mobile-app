@@ -741,12 +741,39 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
 
     override suspend fun sendRequest(request: Request): Result<Answer> =
         suspendCancellableCoroutine { continuation ->
-            rpcEngine.registerCallback(request.messageId) { response ->
+            // Per-request lifecycle log (start / sent / resumed / cancelled).
+            // Pair with `fetch[<label>]` lines emitted by `KmpHelper.launchFetch`
+            // when diagnosing where a hung round-trip stalled. All markers log
+            // at `.w` so they survive in OSLog archives — `.i` / `.d` are
+            // memory-only and roll out of the ring buffer before a typical
+            // sysdiagnose / `log archive` capture sees them.
+            val msgId = request.messageId
+            val cmd = request.command
+            val startMs = currentTimeMillis()
+            logger.w { "sendRequest[$msgId] cmd=$cmd start" }
+
+            rpcEngine.registerCallback(msgId) { response ->
+                logger.w {
+                    "sendRequest[$msgId] cmd=$cmd resumed in " +
+                        "${currentTimeMillis() - startMs}ms"
+                }
                 continuation.resume(Result.success(response))
+            }
+            // Clean up the rpcEngine callback if the parent coroutine is
+            // cancelled (e.g. caller's `withTimeoutOrNull` fires) — without
+            // this, a never-arriving response leaves an orphaned callback in
+            // rpcEngine for the lifetime of the session.
+            continuation.invokeOnCancellation {
+                logger.w {
+                    "sendRequest[$msgId] cmd=$cmd cancelled after " +
+                        "${currentTimeMillis() - startMs}ms"
+                }
+                rpcEngine.removeCallback(msgId)
             }
             launch {
                 val t = transport ?: run {
-                    rpcEngine.removeCallback(request.messageId)
+                    logger.w { "sendRequest[$msgId] cmd=$cmd transport=null at send time" }
+                    rpcEngine.removeCallback(msgId)
                     continuation.resume(Result.failure(IllegalStateException("Not connected")))
                     return@launch
                 }
@@ -754,9 +781,10 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
                     val jsonObject =
                         myJson.encodeToJsonElement(Request.serializer(), request) as JsonObject
                     t.send(jsonObject)
+                    logger.w { "sendRequest[$msgId] cmd=$cmd sent" }
                 } catch (e: Exception) {
-                    logger.e(e) { "sendRequest FAILED cmd=${request.command}" }
-                    rpcEngine.removeCallback(request.messageId)
+                    logger.e(e) { "sendRequest[$msgId] cmd=$cmd send FAILED" }
+                    rpcEngine.removeCallback(msgId)
                     continuation.resume(Result.failure(e))
                     // Don't trigger full disconnect if transport is already reconnecting
                     val transportState = transport?.state?.value

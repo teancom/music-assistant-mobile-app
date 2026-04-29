@@ -7,6 +7,7 @@ import io.music_assistant.client.data.model.client.Player
 import io.music_assistant.client.data.model.client.PlayerData
 import io.music_assistant.client.data.model.client.Queue
 import io.music_assistant.client.data.model.client.QueueInfo
+import io.music_assistant.client.data.model.client.QueueInfo.Companion.isStaleReplay
 import io.music_assistant.client.data.model.client.QueueTrack
 import io.music_assistant.client.data.model.server.PlayerType
 import io.music_assistant.client.data.model.server.RepeatMode
@@ -14,6 +15,7 @@ import io.music_assistant.client.player.MediaPlayerController
 import io.music_assistant.client.settings.SettingsRepository
 import io.music_assistant.client.ui.compose.common.DataState
 import io.music_assistant.client.ui.compose.common.action.PlayerAction
+import io.music_assistant.client.utils.currentTimeMillis
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -146,7 +148,21 @@ class LocalPlayerRepository(
 
     fun onServerQueueUpdate(queueInfo: QueueInfo) {
         _localPlayerData.update { current ->
-            current?.copy(
+            if (current == null) return@update null
+            // Stale-event gate: see [QueueInfo.isStaleReplay]. Without this guard a
+            // server replay (observed around Siri "next track" handoffs and queue-
+            // mutation races) clobbers fresher state — the playhead snaps backward
+            // or the previous track briefly reappears.
+            val currentInfo = (current.queue as? DataState.Data)?.data?.info
+            if (isStaleReplay(incoming = queueInfo, existing = currentInfo)) {
+                log.d {
+                    "Dropping stale queue event for ${queueInfo.id}: " +
+                        "${queueInfo.elapsedTimeLastUpdated} < " +
+                        "${currentInfo?.elapsedTimeLastUpdated}"
+                }
+                return@update current
+            }
+            current.copy(
                 queue = DataState.Data(
                     Queue(
                         info = queueInfo,
@@ -220,9 +236,21 @@ class LocalPlayerRepository(
         _localPlayerData.update { current ->
             current?.let { pd ->
                 val queueData = pd.queue as? DataState.Data ?: return@update pd
+                // Bump `elapsedTimeLastUpdated` to client wall clock so a server
+                // replay event whose timestamp predates this optimistic write is
+                // rejected by the staleness gate in `onServerQueueUpdate`.
+                // Without this, an older server event with a timestamp newer than
+                // the *previous* server event but older than the optimistic write
+                // would slip through and revert the user-visible toggle.
+                // Assumes client and server clocks are roughly NTP-synced; drift
+                // of seconds is fine because legitimate confirmation events from
+                // the server (post-toggle) are always strictly newer than `now()`.
+                val transformed = transform(queueData.data.info).copy(
+                    elapsedTimeLastUpdated = currentTimeMillis() / 1000.0,
+                )
                 pd.copy(
                     queue = DataState.Data(
-                        queueData.data.copy(info = transform(queueData.data.info)),
+                        queueData.data.copy(info = transformed),
                     ),
                 )
             }

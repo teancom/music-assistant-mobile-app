@@ -6,24 +6,151 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
 
     var interfaceController: CPInterfaceController?
 
+    // MARK: - Readiness state
+    //
+    // `isReady` mirrors `serviceClient.isReadyForCommands` so synchronous
+    // tap-time checks don't have to await the StateFlow. Updated by the
+    // `readinessSubscription` callback on the main thread (Kotlin's
+    // `mainScope` uses `Dispatchers.Main`).
+    private var isReady: Bool = false
+    private var readinessSubscription: Cancellable?
+
+    // Weakly held so we can re-fire the homepage fetch on a connectivity
+    // restore without retaining the template after CarPlay disconnects.
+    private weak var libraryTemplate: CPListTemplate?
+    private weak var libraryBrowseSection: CPListSection?
+
+    // One-shot subscription that pushes Now Playing the first time
+    // local-player state becomes non-null after `setupTemplates()` runs.
+    // Cancelled either on first push or on disconnect.
+    private var initialPushSubscription: Cancellable?
+
     // MARK: - CPTemplateApplicationSceneDelegate
 
     func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene, didConnect interfaceController: CPInterfaceController) {
         self.interfaceController = interfaceController
         print("CP: Connected to CarPlay")
         KmpHelper.shared.onExternalConsumerActive()
+        // While CarPlay is connected, force the local sendspin player as the
+        // ephemeral selection. Doesn't persist — phone-side player choice
+        // resumes on disconnect. See `KmpHelper.selectLocalForCarPlay`.
+        KmpHelper.shared.selectLocalForCarPlay()
+        // Subscribe to readiness before `setupTemplates` runs so `isReady` is
+        // populated by the time the user can tap anything. The first fire is
+        // synchronous (StateFlow re-emits the current value on subscribe).
+        // Kotlin lambda parameters of type `(Boolean) -> Unit` expose as
+        // `KotlinBoolean` to Swift (a boxed reference because the underlying
+        // `Function1<Boolean, Unit>` type is generic over reference types).
+        // Unbox at the boundary so downstream code keeps using `Bool`.
+        readinessSubscription = KmpHelper.shared.observeReadiness { [weak self] ready in
+            self?.handleReadinessChange(ready.boolValue)
+        }
         setupTemplates()
     }
 
     func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene, didDisconnectInterfaceController interfaceController: CPInterfaceController) {
+        // Cancel subscriptions before tearing down state to avoid the
+        // callbacks racing with a nil interfaceController.
+        readinessSubscription?.cancel()
+        readinessSubscription = nil
+        initialPushSubscription?.cancel()
+        initialPushSubscription = nil
+        libraryTemplate = nil
+        libraryBrowseSection = nil
         self.interfaceController = nil
         KmpHelper.shared.onExternalConsumerInactive()
+        // Clear the ephemeral CarPlay player override so the user's persisted
+        // phone-side choice wins again.
+        KmpHelper.shared.clearCarPlayPlayerSelection()
         print("CP: Disconnected from CarPlay")
     }
 
+    // MARK: - Readiness handling
+
+    /// Called from the Kotlin readiness subscription. The closure already runs
+    /// on `Dispatchers.Main` (UIKit main thread on iOS), so direct UI updates
+    /// are safe — no `DispatchQueue.main.async` hop needed. We still defend
+    /// against being called after a teardown by checking `interfaceController`.
+    private func handleReadinessChange(_ ready: Bool) {
+        let wasReady = isReady
+        isReady = ready
+        guard interfaceController != nil else { return }
+
+        if !wasReady && ready {
+            // false → true: re-fire the homepage recommendations fetch in
+            // case it ran during the dead period and got an empty/timeout
+            // result. Drilldown templates are deeper in the stack and
+            // re-fetch when re-entered, so we only need to refresh the
+            // top-level Library here.
+            refreshLibraryOnReconnect()
+        }
+    }
+
+    private func refreshLibraryOnReconnect() {
+        guard
+            let template = libraryTemplate,
+            let browseSection = libraryBrowseSection
+        else { return }
+        loadRecommendations(for: template, browseSection: browseSection)
+    }
+
+    /// Presents a transient alert when the user taps a button while the
+    /// transport is down. Without this, taps silently no-op and the user
+    /// thinks the app is frozen. Auto-dismisses on OK.
+    private func showOfflineAlert() {
+        let alert = CPAlertTemplate(
+            titleVariants: ["Not connected — try again when reconnected"],
+            actions: [
+                CPAlertAction(title: "OK", style: .default) { [weak self] _ in
+                    self?.interfaceController?.dismissTemplate(animated: true, completion: nil)
+                }
+            ]
+        )
+        interfaceController?.presentTemplate(alert, animated: true, completion: nil)
+    }
+
+    /// Pushes the Library root immediately, then arms a one-shot subscription
+    /// that adds CPNowPlayingTemplate on top the first time the local
+    /// player has a track — provided the user hasn't navigated away from
+    /// the Library root in the meantime.
+    ///
+    /// Subscription-based because `templateApplicationScene(_:didConnect:)`
+    /// fires for every scene re-establishment (including the engine-off →
+    /// engine-on cycle), and the local player state is cleared on the
+    /// preceding backgrounded disconnect. A synchronous "do we have a
+    /// track?" read at `didConnect` time always sees nothing; the right
+    /// signal arrives a few seconds later when WebRTC re-authenticates and
+    /// the queue payload re-hydrates.
     private func setupTemplates() {
         let libraryTemplate = createLibraryTemplate()
-        interfaceController?.setRootTemplate(libraryTemplate, animated: true, completion: nil)
+        interfaceController?.setRootTemplate(libraryTemplate, animated: true) { [weak self] _, _ in
+            self?.subscribeToLocalPlayerForInitialPush()
+        }
+    }
+
+    private func subscribeToLocalPlayerForInitialPush() {
+        // Local capture so we can cancel from inside the closure on first
+        // qualifying emission — `initialPushSubscription` reassignment
+        // happens before the closure can self-cancel cleanly otherwise.
+        var hasPushed = false
+        initialPushSubscription = KmpHelper.shared.observeLocalPlayerPresence { [weak self] present in
+            guard let self = self, !hasPushed, present.boolValue else { return }
+            // Top-template identity check: if the user has navigated past the
+            // Library root (e.g. opened Browse → Artists), they're already
+            // engaged; pushing Now Playing on top of their drilldown would
+            // be jarring. Identity comparison is safe because we hold a weak
+            // reference to the same template instance set as root.
+            if self.interfaceController?.topTemplate === self.libraryTemplate {
+                self.interfaceController?.pushTemplate(
+                    CPNowPlayingTemplate.shared,
+                    animated: false,
+                    completion: nil
+                )
+            }
+            hasPushed = true
+            self.initialPushSubscription?.cancel()
+            self.initialPushSubscription = nil
+        }
     }
 
     // MARK: - UI Construction
@@ -116,6 +243,12 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
 
         let libraryList = CPListTemplate(title: "Library", sections: [browseSection, loadingSection])
 
+        // Track these weakly so a connectivity-restore transition can
+        // re-fire the recommendations fetch without walking the template
+        // stack at restore time.
+        self.libraryTemplate = libraryList
+        self.libraryBrowseSection = browseSection
+
         // Async load recommendation folders
         loadRecommendations(for: libraryList, browseSection: browseSection)
 
@@ -125,8 +258,29 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     // MARK: - Data Loading Helpers
 
     private func loadRecommendations(for template: CPListTemplate, browseSection: CPListSection) {
-        CarPlayContentManager.shared.fetchRecommendationFolders { [weak self] (folders: [AppMediaItem.RecommendationFolder]) in
+        CarPlayContentManager.shared.fetchRecommendationFolders { [weak self] (folders: [AppMediaItem.RecommendationFolder]?) in
             guard let self = self else { return }
+
+            // nil means the fetch timed out (transport down or unhealthy).
+            // Show a disconnected affordance — `handleReadinessChange`
+            // re-fires this method when readiness flips back to true, so the
+            // user recovers automatically without having to back out and
+            // re-enter.
+            guard let folders = folders else {
+                let disconnectedItem = CPListItem(
+                    text: "Disconnected — reconnecting…",
+                    detailText: nil,
+                    image: UIImage(systemName: "wifi.exclamationmark")
+                )
+                disconnectedItem.handler = nil
+                let disconnectedSection = CPListSection(
+                    items: [disconnectedItem],
+                    header: nil,
+                    sectionIndexTitle: nil
+                )
+                template.updateSections([browseSection, disconnectedSection])
+                return
+            }
 
             if folders.isEmpty {
                 let emptyItem = CPListItem(text: "No recommendations", detailText: nil)
@@ -167,9 +321,21 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
 
                 let row = CPListImageRowItem(text: folder.title, images: images)
                 row.listImageRowHandler = { [weak self] _, index, completion in
+                    guard let self = self else { completion(); return }
+                    // Surface a visible alert instead of silently dropping
+                    // the tap when the transport is down. Recommendation
+                    // rows intentionally retain "tap to play" for every
+                    // type — we only gate on connectivity, not on item
+                    // type. (See `handleItemSelection` for the type-aware
+                    // gating that applies on the Browse → Category path.)
+                    guard self.isReady else {
+                        self.showOfflineAlert()
+                        completion()
+                        return
+                    }
                     if index < displayItems.count {
                         CarPlayContentManager.shared.playItem(displayItems[index])
-                        self?.interfaceController?.pushTemplate(CPNowPlayingTemplate.shared, animated: true, completion: nil)
+                        self.interfaceController?.pushTemplate(CPNowPlayingTemplate.shared, animated: true, completion: nil)
                     }
                     completion()
                 }
@@ -195,9 +361,13 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     // MARK: - Navigation Helpers
 
     private func pushBrowseGrid() {
+        // Gate at entry. The grid template fires fetchers on construction
+        // (via `pushCategoryTemplate.fetcher`) which would otherwise spin
+        // indefinitely on a dead transport.
+        guard isReady else { showOfflineAlert(); return }
         let imageSize = CGSize(width: 100, height: 100)
         let manager = CarPlayContentManager.shared
-        let categories: [(title: String, fetcher: (@escaping ([CPListItem]) -> Void) -> Void)] = [
+        let categories: [(title: String, fetcher: (@escaping ([CPListItem]?) -> Void) -> Void)] = [
             ("Artists",    manager.fetchArtists),
             ("Albums",     manager.fetchAlbums),
             ("Tracks",     manager.fetchTracks),
@@ -216,9 +386,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
         self.interfaceController?.pushTemplate(gridTemplate, animated: true, completion: nil)
     }
 
+    /// Fires the fetcher then either populates the template with the result
+    /// rows or, on a nil (timeout) response, swaps in a "Disconnected —
+    /// reconnecting…" affordance. The shape mirrors [pushDrilldown] but
+    /// targets the simpler "list of CPListItem" fetchers used for Browse →
+    /// Category.
     private func pushCategoryTemplate(
         title: String,
-        fetcher: (@escaping ([CPListItem]) -> Void) -> Void
+        fetcher: (@escaping ([CPListItem]?) -> Void) -> Void
     ) {
         let template = CPListTemplate(title: title, sections: [])
         let loadingItem = CPListItem(text: "Loading...", detailText: nil)
@@ -227,8 +402,19 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
         self.interfaceController?.pushTemplate(template, animated: true, completion: nil)
 
         fetcher { [weak self] items in
-            self?.attachHandlers(to: items)
-            template.updateSections([CPListSection(items: items)])
+            guard let self = self else { return }
+            if let items = items {
+                self.attachHandlers(to: items)
+                template.updateSections([CPListSection(items: items)])
+            } else {
+                let disconnectedItem = CPListItem(
+                    text: "Disconnected — reconnecting…",
+                    detailText: nil,
+                    image: UIImage(systemName: "wifi.exclamationmark")
+                )
+                disconnectedItem.handler = nil
+                template.updateSections([CPListSection(items: [disconnectedItem])])
+            }
         }
     }
 
@@ -243,11 +429,97 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
         }
     }
 
+    /// Type-aware dispatch.
+    ///
+    /// Container items (Artist, Album, Playlist) drill in to the contained
+    /// items. Leaf items (Track, RadioStation, Podcast, Audiobook,
+    /// PodcastEpisode) play and push Now Playing.
+    ///
+    /// This only governs the explicit Browse → Category → Item path. The
+    /// recommendation row in `loadRecommendations` deliberately retains
+    /// "tap to play" for every item type — recommendations are a curated
+    /// "play this now" carousel, not a drilldown surface.
     private func handleItemSelection(_ item: CPSelectableListItem) {
-        if let cpListItem = item as? CPListItem,
-           let mediaItem = cpListItem.userInfo as? AppMediaItem {
+        // Drop offline taps with a visible alert. Without this, tapping a
+        // track on a dead transport silently no-ops and the user thinks
+        // CarPlay is frozen.
+        guard isReady else { showOfflineAlert(); return }
+        guard
+            let cpListItem = item as? CPListItem,
+            let mediaItem = cpListItem.userInfo as? AppMediaItem
+        else { return }
+
+        if let artist = mediaItem as? AppMediaItem.Artist {
+            pushAlbumsForArtist(artist)
+        } else if let album = mediaItem as? AppMediaItem.Album {
+            pushTracksForAlbum(album)
+        } else if let playlist = mediaItem as? AppMediaItem.Playlist {
+            pushTracksForPlaylist(playlist)
+        } else {
+            // Track / RadioStation / Podcast / Audiobook / PodcastEpisode —
+            // leaf-level items play immediately.
             CarPlayContentManager.shared.playItem(mediaItem)
             self.interfaceController?.pushTemplate(CPNowPlayingTemplate.shared, animated: true, completion: nil)
+        }
+    }
+
+    // MARK: - Drilldown push helpers
+    //
+    // Each of these mirrors `pushCategoryTemplate`'s shape: push an empty
+    // template with a "Loading…" row, fire the fetch, populate. The fetch
+    // returns `nil` on timeout (Kotlin-side `withTimeoutOrNull`); when that
+    // happens we surface a disconnected row so the user gets visible
+    // feedback rather than a perpetual spinner. (L2 will refine the
+    // disconnected UI; for now we use a generic "Couldn't load" message.)
+
+    private func pushAlbumsForArtist(_ artist: AppMediaItem.Artist) {
+        pushDrilldown(title: "Albums by \(artist.name)") { completion in
+            CarPlayContentManager.shared.fetchAlbumsForArtist(artist, completion: completion)
+        }
+    }
+
+    private func pushTracksForAlbum(_ album: AppMediaItem.Album) {
+        pushDrilldown(title: album.name) { completion in
+            CarPlayContentManager.shared.fetchTracksForAlbum(album, completion: completion)
+        }
+    }
+
+    private func pushTracksForPlaylist(_ playlist: AppMediaItem.Playlist) {
+        pushDrilldown(title: playlist.name) { completion in
+            CarPlayContentManager.shared.fetchTracksForPlaylist(playlist, completion: completion)
+        }
+    }
+
+    /// Common shape for drilldown pushes: synchronously pushes a loading
+    /// template, fires `fetcher`, then either replaces the section with
+    /// the result rows (handlers attached so child taps re-enter
+    /// `handleItemSelection`) or with a single disconnected row when the
+    /// fetcher reports nil.
+    private func pushDrilldown(
+        title: String,
+        fetcher: @escaping (@escaping ([CPListItem]?) -> Void) -> Void
+    ) {
+        let template = CPListTemplate(title: title, sections: [])
+        let loadingItem = CPListItem(text: "Loading...", detailText: nil)
+        template.updateSections([CPListSection(items: [loadingItem])])
+        self.interfaceController?.pushTemplate(template, animated: true, completion: nil)
+
+        fetcher { [weak self] items in
+            guard let self = self else { return }
+            if let items = items {
+                self.attachHandlers(to: items)
+                template.updateSections([CPListSection(items: items)])
+            } else {
+                // Same disconnected affordance as the homepage and
+                // category templates so users get consistent feedback.
+                let disconnectedItem = CPListItem(
+                    text: "Disconnected — reconnecting…",
+                    detailText: nil,
+                    image: UIImage(systemName: "wifi.exclamationmark")
+                )
+                disconnectedItem.handler = nil
+                template.updateSections([CPListSection(items: [disconnectedItem])])
+            }
         }
     }
 }

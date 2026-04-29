@@ -259,6 +259,26 @@ class SettingsRepository(
         _lastConnectionMode.update { mode }
     }
 
+    // Persisted user player choice. Null means "no explicit choice yet" — on
+    // first launch (or after user clears it) we fall back to the local sendspin
+    // player when present. This is intentionally NOT updated on the CarPlay
+    // ephemeral local-player override: connecting CarPlay forces local
+    // sendspin for the duration of the drive but doesn't overwrite the user's
+    // phone-side preference (e.g. kitchen speaker for couch listening).
+    private val _lastSelectedPlayerId = MutableStateFlow(
+        settings.getStringOrNull("last_selected_player_id"),
+    )
+    val lastSelectedPlayerId = _lastSelectedPlayerId.asStateFlow()
+
+    fun setLastSelectedPlayerId(id: String?) {
+        if (id.isNullOrBlank()) {
+            settings.remove("last_selected_player_id")
+        } else {
+            settings.putString("last_selected_player_id", id)
+        }
+        _lastSelectedPlayerId.update { id }
+    }
+
     // Connection history (most-recent-first, max 10 entries)
     private val _connectionHistory = MutableStateFlow(loadConnectionHistory())
     val connectionHistory = _connectionHistory.asStateFlow()

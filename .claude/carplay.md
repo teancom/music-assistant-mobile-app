@@ -1,6 +1,6 @@
 # CarPlay & Siri Integration
 
-**Last reviewed:** 2026-04-28
+**Last reviewed:** 2026-04-29
 
 The iOS app exposes Music Assistant as both a CarPlay audio app and a Siri media destination. Both surfaces share the same KMP bridge (`KmpHelper`) for MA operations and a single `SiriIntentHandler` class for the three media-domain intents.
 
@@ -24,7 +24,18 @@ Root: CPListTemplate ("Library")
     └── RecommendationFolders with artwork thumbnails (up to 8 per folder)
 ```
 
-User taps an item → `CarPlayContentManager.playItem()` → `KmpHelper.playMediaItem()` → `CPNowPlayingTemplate.shared` is pushed → `NowPlayingManager` updates `MPNowPlayingInfoCenter` for artwork/metadata/remote commands.
+Item-tap dispatch is type-aware on the Browse → Category path:
+
+| Tapped item | Action |
+|---|---|
+| `Artist` | Push drilldown of albums for that artist (`fetchAlbumsByArtist`). |
+| `Album` | Push drilldown of tracks on that album (`fetchTracksByAlbum`). |
+| `Playlist` | Push drilldown of tracks in that playlist (`fetchTracksByPlaylist`). |
+| `Track` / `RadioStation` / `Podcast` / `Audiobook` / `PodcastEpisode` | Play immediately and push `CPNowPlayingTemplate.shared`. |
+
+The recommendation row at the Library root deliberately retains "tap to play" for every item type — recommendations are a curated "play this now" carousel, not a drilldown surface.
+
+Leaf-item tap path: `CarPlayContentManager.playItem()` → `KmpHelper.playMediaItem()` → `CPNowPlayingTemplate.shared` is pushed → `NowPlayingManager` updates `MPNowPlayingInfoCenter` for artwork/metadata/remote commands.
 
 ### Template constraints (iOS 18+)
 
@@ -32,6 +43,43 @@ User taps an item → `CarPlayContentManager.playItem()` → `KmpHelper.playMedi
 - `CPSearchTemplate` cannot be pushed onto the navigation stack either.
 - Pushable templates: `CPListTemplate`, `CPGridTemplate`, `CPNowPlayingTemplate`, `CPAlertTemplate`, `CPActionSheetTemplate`, `CPVoiceControlTemplate`.
 - In-app search is unavailable; search is Siri-driven via `INSearchForMediaIntent`.
+
+### Readiness gating
+
+`CarPlaySceneDelegate` mirrors `serviceClient.isReadyForCommands` into a local `isReady: Bool`, fed by `KmpHelper.observeReadiness { ready in … }`. The first emission is synchronous (StateFlow re-emits the current value on subscribe), so by the time `setupTemplates()` runs `isReady` is populated.
+
+Tap-time policy:
+
+- **Browse grid entry** — gated at `pushBrowseGrid()`. A tap while `!isReady` calls `showOfflineAlert()` (a `CPAlertTemplate` with title "Not connected — try again when reconnected"). Without the gate, the grid template's fetcher closures spin indefinitely on a dead transport.
+- **Browse → Category → Item dispatch** — gated in `handleItemSelection`. Drops offline taps with a visible alert instead of silently no-opping.
+- **Recommendation rows** — gated per-tap inside `listImageRowHandler`. Same alert.
+
+Connectivity-restore: the `false → true` edge in `handleReadinessChange` re-fires `loadRecommendations` for the Library root via the weakly held `libraryTemplate` / `libraryBrowseSection` references. Drilldown templates deeper in the stack don't need re-fetch logic because they re-fetch when re-entered.
+
+Subscriptions are torn down before state cleanup in `didDisconnectInterfaceController` so callbacks can't race a nil `interfaceController`.
+
+### Disconnected affordance
+
+`KmpHelper` fetchers return `List<…>?` where `nil = round-trip exceeded `FETCH_TIMEOUT_MS` (or otherwise failed)` and an empty list = "the server answered with nothing." Swift renders these distinctly:
+
+- **`nil`** → swap in a single `CPListItem` with text "Disconnected — reconnecting…" and the `wifi.exclamationmark` SF Symbol. Tap is a no-op (`item.handler = nil`). Used by the Library recommendations area, `pushCategoryTemplate`, and every drilldown push (`pushAlbumsForArtist` / `pushTracksForAlbum` / `pushTracksForPlaylist`, all routed through the shared `pushDrilldown` helper).
+- **`[]`** → empty-state row ("No recommendations" on the home; default empty section on category lists).
+
+The disconnected row is intentionally identical across all three surfaces so users get consistent feedback. `handleReadinessChange` recovers the Library root automatically; deeper templates self-heal on re-entry.
+
+### Initial Now Playing push
+
+`setupTemplates()` arms a one-shot subscription via `KmpHelper.observeLocalPlayerPresence` rather than reading a snapshot. The subscription pushes `CPNowPlayingTemplate.shared` on top of the Library root the first time `mainDataSource.localPlayer?.queueInfo?.currentItem` is non-null, then cancels itself. The predicate checks for a populated current item, not just the player's existence — without that, an idle local player with no queue would push an empty Now Playing template.
+
+Subscription is the right shape because `templateApplicationScene(_:didConnect:)` fires for every scene re-establishment (including engine-off → engine-on cycles), and the local-player value is cleared on the preceding backgrounded disconnect. A snapshot read at `didConnect` time always sees nothing; the right signal arrives a few seconds later when the data channel re-authenticates and the queue payload re-hydrates.
+
+Top-template identity check: if the user has navigated past the Library root (e.g. opened Browse → Artists), the push is suppressed — pushing Now Playing on top of an active drilldown would be jarring. Identity comparison against the weakly held `libraryTemplate` is the test.
+
+### CarPlay player override (ephemeral selection)
+
+Sitting in the car implies "play through the car." On `didConnect`, `CarPlaySceneDelegate` calls `KmpHelper.shared.selectLocalForCarPlay()`, which routes to `MainDataSource.setEphemeralPlayerSelection(settings.sendspinClientId.value)` — forcing the local Sendspin player as the active selection while CarPlay is connected.
+
+The override is **ephemeral**. It does NOT write `SettingsRepository.lastSelectedPlayerId`. On `didDisconnect`, `clearCarPlayPlayerSelection()` clears `_ephemeralPlayerId` and the user's persisted phone-side choice (e.g. kitchen speaker for couch use) wins again. See `.claude/architecture.md` § "Derivable state: prefer pure resolvers over state-machine coroutines" for the resolution order.
 
 ### Browse icons
 
@@ -161,29 +209,51 @@ Returns `Boolean` synchronously: `true` if the request was dispatched, `false` i
 
 ## KmpHelper bridge methods
 
-iOS-only Swift-callable API in `KmpHelper.kt`:
+iOS-only Swift-callable API in `KmpHelper.kt`. Every fetcher is wrapped in `withTimeoutOrNull(FETCH_TIMEOUT_MS = 5_000)` and returns `List<…>?`. **`nil` means the round trip timed out**, distinct from an empty list. Swift uses this to render a "Disconnected — reconnecting…" affordance without indefinite spinners — see § "Disconnected affordance".
 
 | Method | MA Request / behavior |
 |---|---|
-| `fetchArtists / Albums / Tracks / Playlists / Audiobooks / Podcasts / RadioStations` | `Request.<Type>.listLibrary()` |
-| `fetchRecommendations` | `Request.Library.recommendations()` |
-| `fetchRecommendationFolders` | Same, filtered to `AppMediaItem.RecommendationFolder` |
+| `fetchArtists / Albums / Tracks / Playlists / Audiobooks / Podcasts / RadioStations` | `Request.<Type>.listLibrary()` → `List<AppMediaItem>?` |
+| `fetchRecommendations` | `Request.Library.recommendations()` → `List<AppMediaItem>?` |
+| `fetchRecommendationFolders` | Same, filtered to `AppMediaItem.RecommendationFolder` → `List<…>?` |
+| `fetchAlbumsByArtist(artist)` | `Request.Artist.getAlbums(itemId, providerInstanceIdOrDomain = artist.provider, inLibraryOnly = false)`, filtered to `AppMediaItem.Album`. Used by the CarPlay Artist drilldown — `inLibraryOnly = false` so users get the full discography in the car. |
+| `fetchTracksByAlbum(album)` | `Request.Album.getTracks(itemId, providerInstanceIdOrDomain = album.provider, inLibraryOnly = false)`, filtered to `AppMediaItem.Track`. |
+| `fetchTracksByPlaylist(playlist)` | `Request.Playlist.getTracks(itemId, providerInstanceIdOrDomain = playlist.provider, forceRefresh = null)`, filtered to `AppMediaItem.Track`. |
 | `search(query)` | 6 media types (artist/album/track/playlist/audiobook/radio), `limit=10`, `libraryOnly=false` |
-| `playMediaItem(item)` | Selected player + `QueueOption.PLAY` |
+| `playMediaItem(item)` | Selected player + `QueueOption.PLAY`. Selected player is sourced from `MainDataSource.selectedPlayerIndex`, which honors the ephemeral CarPlay override. |
 | `setFavorite(item, favorite) -> Boolean` | `addFavorite(uri\|mediaUri)` or `removeFavorite(id, mediaType)`. False if no URI for add. |
-| `getServerUrl() -> String?` | The connected server's base URL |
-| `getServerId() -> String?` | The connected server's stable UUID (from `ServerInfo.server_id` in the handshake) |
+| `getServerUrl() -> String?` | The connected server's base URL. |
+| `getServerId() -> String?` | The connected server's stable UUID (from `ServerInfo.server_id` in the handshake). |
+| `observeReadiness((Bool) -> Unit) -> Cancellable` | Subscribe to `serviceClient.isReadyForCommands`. Fires with the current value on subscribe. Swift must `cancel()` on disconnect. |
+| `observeLocalPlayerPresence((Bool) -> Unit) -> Cancellable` | Subscribe to `mainDataSource.localPlayer?.queueInfo?.currentItem != null`, distinct-until-changed. Fires with the current value on subscribe. Used by the CarPlay one-shot initial-push subscription so Now Playing only opens when there's actually a track to display. |
+| `selectLocalForCarPlay()` | Set the ephemeral player override to the local Sendspin client id. Does not persist. |
+| `clearCarPlayPlayerSelection()` | Clear the ephemeral override; user's persisted `lastSelectedPlayerId` resumes via the resolver. |
+| `onExternalConsumerActive() / onExternalConsumerInactive()` | CarPlay scene lifecycle hooks for the underlying transport. |
 
-All completion handlers fire on `Dispatchers.Main` (= iOS main thread on Kotlin/Native).
+All completion handlers and subscription callbacks fire on `Dispatchers.Main` (= iOS main thread on Kotlin/Native), so direct UI updates from Swift closures are safe without an extra `DispatchQueue.main.async` hop.
+
+### `Cancellable`
+
+```kotlin
+fun interface Cancellable { fun cancel() }
+```
+
+Returned by every `observe*` subscription. A Kotlin `fun interface` lowers to a plain closure-conforming type on the K/N side, so Swift can hold and `cancel()` from any thread without needing a coroutine context. CarPlay holds two: `readinessSubscription` and `initialPushSubscription`, both cancelled in `didDisconnectInterfaceController` (cancelled before tearing down state to avoid callbacks racing a nil `interfaceController`).
 
 ---
 
 ## Adding things
 
 **A new browse category:**
-1. Add `fetch<Foo>()` to `KmpHelper.kt` (iosMain).
+1. Add `fetch<Foo>()` to `KmpHelper.kt` (iosMain). Wrap in `withTimeoutOrNull(FETCH_TIMEOUT_MS)` and return `List<AppMediaItem>?` — the `nil = timeout` contract is what powers the disconnected affordance in Swift.
 2. Add the corresponding method to `CarPlayContentManager.swift`.
-3. Add a button + handler in `CarPlaySceneDelegate.swift`'s grid.
+3. Add a button + handler in `CarPlaySceneDelegate.swift`'s grid (use `pushCategoryTemplate` for free disconnected/empty handling).
+
+**A new drilldown:**
+1. Add `fetch<Foo>By<Container>()` to `KmpHelper.kt` mirroring `fetchAlbumsByArtist` — `withTimeoutOrNull` wrapper, returns `List<AppMediaItem>?`, filtered to the expected subtype.
+2. Add a `fetch<Foo>For<Container>` bridge in `CarPlayContentManager.swift` that maps the Kotlin items to `[CPListItem]?`.
+3. Add a `push<Foo>For<Container>` helper in `CarPlaySceneDelegate.swift` that calls `pushDrilldown(title:fetcher:)`. The `pushDrilldown` helper handles the loading-template push, the tap-handler attachment, and the nil-result disconnected affordance.
+4. Wire it into `handleItemSelection`'s type switch.
 
 **A new Siri intent:**
 1. Add the protocol conformance to `SiriIntentHandler` (extension).
@@ -211,13 +281,31 @@ Common failure modes:
 - Intent never reaches `application(_:handlerFor:)` → the app isn't in `assistant_service`'s `installedApps filtered for intent:...` list. Re-check Info.plist and the SiriKit capability in Signing & Capabilities (capability declares which media types we handle).
 - `bestMatch` picks the wrong item → check the `bestMatch:` log line for the score; the query → token decomposition is in `tokens()`. Likely candidates: missing diacritic in MA's index, or the score is being diluted by extra query tokens.
 
+### Hung-fetch diagnosis
+
+CarPlay fetches and the underlying RPCs emit per-stage lifecycle markers so a stalled drilldown can be located by reading OSLog. Two correlated streams:
+
+- `KmpHelper` (tag `KmpHelper`) wraps every fetcher in `launchFetch`, which logs four lines per fetch labelled by call site (`recommendations`, `albumsByArtist:<itemId>`, `search:<query>`, etc.):
+  - `fetch[<label>] start`
+  - `fetch[<label>] returned N items in Xms` *or* `fetch[<label>] timeout after Xms`
+  - `fetch[<label>] delivered to Swift (Xms total)`
+- `KtorServiceClient.sendRequest` logs four lines per RPC keyed by `messageId`:
+  - `sendRequest[<msgId>] cmd=<command> start`
+  - `sendRequest[<msgId>] cmd=<command> sent`
+  - `sendRequest[<msgId>] cmd=<command> resumed in Xms` *or* `cancelled after Xms`
+  - error variants: `transport=null at send time`, `send FAILED`
+
+Co-read the two streams to identify the stalled rung. `fetch[…] start` with no matching `sendRequest[…] start` indicates a wedge before the request is issued; `sendRequest[…] sent` with no `resumed` before a `fetch[…] timeout` means the round-trip itself stalled and the caller's `withTimeoutOrNull` won. The `cancelled after` line on `sendRequest` confirms the orphaned-callback cleanup ran (`continuation.invokeOnCancellation` removes the rpcEngine registration).
+
 ---
 
-## Status (2026-04-28)
+## Status (2026-04-29)
 
 | Path | State |
 |---|---|
 | CarPlay browse + play (simulator) | ✅ |
+| CarPlay drilldown (Artist → Albums, Album → Tracks, Playlist → Tracks) | Builds; interactive walkthrough pending |
+| CarPlay readiness gating + disconnected affordance | Builds; interactive walkthrough pending |
 | CarPlay browse + play (in-car) | Untested |
 | `INPlayMediaIntent` from "Hey Siri" on iPhone | ✅ verified for tracks, albums, artists |
 | `INUpdateMediaAffinityIntent` ("I love this song") | ⚠️ Server-side favorite applies correctly. Siri's own NLG fails with `SiriAudioAffinityScorer Got unexpected parse` because Siri can't ground the spoken confirmation against an unknown item — renders "something went wrong" UI. **Blocked on Spotlight indexing.** |

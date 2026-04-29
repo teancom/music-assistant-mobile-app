@@ -1,5 +1,7 @@
 # Architecture Patterns
 
+**Last reviewed:** 2026-04-29
+
 ## MVVM + Unidirectional Data Flow
 
 ```
@@ -62,6 +64,78 @@ actual class PlatformFeature {
 - **Repository**: Single source of truth, exposes StateFlows
 - **DataSource**: Network/local data access
 - **Models**: Server DTOs in `model/server/`, domain models in `model/client/`
+
+### Derivable state: prefer pure resolvers over state-machine coroutines
+
+For state that can be expressed as a pure function of inputs, derive it via `combine(...)` over the input flows rather than running a coroutine that watches inputs and writes to a separate `MutableStateFlow`. The derivation re-evaluates on every input change automatically, so late-arriving inputs (e.g. a player joining the list after launch) are picked up without state-machine help, and tests can pin behavior by exercising the resolver as a plain pure function.
+
+**Reference: player selection** in `MainDataSource`:
+
+```kotlin
+private val _userSelectedPlayerId = MutableStateFlow(settings.lastSelectedPlayerId.value)
+private val _ephemeralPlayerId = MutableStateFlow<String?>(null)
+
+private val _selectedPlayerId: StateFlow<String?> =
+    combine(_playersData, _userSelectedPlayerId, _ephemeralPlayerId) { players, user, ephemeral ->
+        resolveSelectedPlayerId(
+            visiblePlayerIds = (players as? DataState.Data)?.data?.map { it.playerId }.orEmpty(),
+            userChoice = user,
+            ephemeral = ephemeral,
+        )
+    }.stateIn(this, SharingStarted.Eagerly, settings.lastSelectedPlayerId.value)
+
+companion object {
+    internal fun resolveSelectedPlayerId(
+        visiblePlayerIds: List<String>,
+        userChoice: String?,
+        ephemeral: String?,
+    ): String? {
+        if (ephemeral != null) return ephemeral                                 // (1) scope override (CarPlay)
+        if (userChoice != null && userChoice in visiblePlayerIds) return userChoice  // (2) visible user pick
+        return visiblePlayerIds.firstOrNull() ?: userChoice                     // (3) first visible, else (4) user as last resort
+    }
+}
+```
+
+Resolution order: ephemeral > visible user choice > first visible > user choice as last resort (last resort holds the persisted value steady while the player list is loading or empty so the UI doesn't flicker).
+
+Writes are scoped:
+- `selectPlayer(player)` writes `_userSelectedPlayerId`. A single collector mirrors that to `SettingsRepository.lastSelectedPlayerId`. **Only the user's explicit picks persist.**
+- `setEphemeralPlayerSelection(playerId?)` writes `_ephemeralPlayerId` and never persists. CarPlay uses this to force local Sendspin for the duration of the drive without overwriting the phone-side preference.
+
+Tests live in `composeApp/src/commonTest/kotlin/io/music_assistant/client/data/SelectedPlayerResolutionTest.kt` and exercise `resolveSelectedPlayerId` directly as a pure function.
+
+### Stale-event gate: monotonic timestamp comparison
+
+Ungated server-event handlers can clobber fresher local state when the server replays older events. The fix is a monotonic timestamp on the payload + a per-id comparison in the handler.
+
+**Reference: queue events** in `QueueInfo` / `MainDataSource`:
+
+```kotlin
+fun isStaleReplay(incoming: QueueInfo, existing: QueueInfo?): Boolean =
+    existing != null &&
+        existing.id == incoming.id &&
+        incoming.elapsedTimeLastUpdated < existing.elapsedTimeLastUpdated
+```
+
+Wired into `MainDataSource.QueueAddedEvent` / `QueueUpdatedEvent` / `QueueItemsUpdatedEvent` handlers and `LocalPlayerRepository.onServerQueueUpdate`. `QueueTimeUpdatedEvent` is **intentionally not gated** because that payload has no server-side timestamp.
+
+`QueueAddedEvent` carries a full queue payload (the server fires it when a new player connects and MA registers its queue) and is the first queue signal the client receives for that id. The handler upserts into `_queueInfos` — replace if the id is already present, append if not — so a CarPlay-time local Sendspin connection populates Now Playing without waiting for a later mutation. `QueueUpdatedEvent` and `QueueItemsUpdatedEvent` only update existing entries; the upsert behavior is what makes `QueueAddedEvent` distinct.
+
+Optimistic UI mutations (e.g. shuffle / repeat toggles in `LocalPlayerRepository.updateOptimisticQueueInfo`) bump `elapsedTimeLastUpdated` to client wall clock so a delayed server replay carrying the pre-toggle state is rejected by the same gate. Acceptable because the gate compares within a single transport session — no cross-session monotonicity is implied or required.
+
+Tests live in `composeApp/src/commonTest/kotlin/io/music_assistant/client/data/model/client/QueueInfoStalenessTest.kt` and `composeApp/src/commonTest/kotlin/io/music_assistant/client/api/EventTest.kt` (`decodesQueueAddedEvent` covers the parse path).
+
+### Per-request lifecycle logging
+
+Diagnostic-grade lifecycle markers on the request path so a hung fetch can be located by reading OSLog rather than re-instrumenting:
+
+- `KmpHelper.launchFetch<T>(label, completion, fetch)` wraps every iOS-bridge fetcher and emits four log lines per fetch: `start`, `returned N items in Xms` / `timeout after Xms`, `delivered to Swift (Xms total)`. All 13 fetchers (`fetchRecommendations`, `fetchRecommendationFolders`, `fetchPlaylists`, `fetchAlbums`, `fetchArtists`, `fetchAudiobooks`, `fetchTracks`, `fetchPodcasts`, `fetchRadioStations`, `search`, `fetchAlbumsByArtist`, `fetchTracksByAlbum`, `fetchTracksByPlaylist`) share this wrapper.
+- `KtorServiceClient.sendRequest` emits four markers per request keyed by `messageId`: `start`, `sent`, `resumed in Xms` / `cancelled after Xms`, plus error variants `transport=null at send time` and `send FAILED`. Pair `fetch[<label>]` lines with `sendRequest[<msgId>]` lines to identify which rung stalled — entered `launchFetch`? made it past the transport send? response received? caller's `withTimeoutOrNull` fired before the response arrived?
+
+All eight markers log at `.w` (Kermit Warn → OSLog `.default`) on purpose. `.i` (info) and `.d` (debug) on iOS go to a memory-only ring buffer that rolls over within minutes; only `.default` and above persist to disk and survive in `log archive` / sysdiagnose captures taken after the fact. The diagnostic ladder is only useful if every rung is readable in the archive, so the lifecycle lines are pinned to the lowest level OSLog persists. The log volume is intentional — these are correlation-by-grep markers, not user-facing telemetry.
+
+`sendRequest` also installs `continuation.invokeOnCancellation { rpcEngine.removeCallback(messageId) }` so a never-arriving response cleans up the rpcEngine-side registration when the parent coroutine cancels (typically the caller's `withTimeoutOrNull`). The suspended coroutine is already cancellable via `suspendCancellableCoroutine`; the cancellation hook is what propagates that cancellation into rpcEngine so the orphaned callback doesn't outlive the request.
 
 ## Compose Guidelines
 

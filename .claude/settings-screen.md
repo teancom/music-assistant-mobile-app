@@ -235,8 +235,21 @@ class AuthenticationViewModel(
 - `SettingsRepository.connectionInfo`: Server connection details
 - `SettingsRepository.token`: Authentication token
 - `SettingsRepository.sendspinEnabled/DeviceName/Port/Path`: Sendspin configuration
+- `SettingsRepository.lastSelectedPlayerId`: Persisted user player choice (nullable). See § "Persisted player selection" below.
 - `ServiceClient.sessionState`: Connection and auth state
 - `AuthenticationManager.authState`: UI-specific auth state
+
+## Persisted player selection
+
+`SettingsRepository.lastSelectedPlayerId: StateFlow<String?>` stores the user's most recent explicit player pick across app launches. Backed by the `last_selected_player_id` key in platform settings (SharedPreferences on Android, NSUserDefaults on iOS).
+
+**Write contract — explicit only.** Only `MainDataSource.selectPlayer(player)` (driven by the in-app player picker UI) ever writes through to this setting. The CarPlay scope-override path (`KmpHelper.selectLocalForCarPlay` → `MainDataSource.setEphemeralPlayerSelection`) intentionally does NOT persist — connecting CarPlay forces the local Sendspin player for the duration of the drive but leaves the user's phone-side preference (e.g. kitchen speaker for couch use) intact for when they return to the phone.
+
+The persistence path is a single `filterNotNull().distinctUntilChanged().collect { settings.setLastSelectedPlayerId(it) }` collector inside `MainDataSource.init`, fed by the upstream `_userSelectedPlayerId` flow. Nulls are filtered out — clearing the persisted value isn't a product requirement and rarely the user's intent.
+
+`setLastSelectedPlayerId(id: String?)` does accept `null`/blank for completeness; in that case it removes the underlying key rather than writing an empty string. Today the only caller is the persistence collector above, so the null branch is a defensive fallback rather than a real path.
+
+See `.claude/architecture.md` § "Derivable state: prefer pure resolvers over state-machine coroutines" for how this value plays into the live selection.
 
 ## Testing Scenarios
 

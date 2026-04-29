@@ -30,6 +30,7 @@ import io.music_assistant.client.data.model.server.events.MediaItemUpdatedEvent
 import io.music_assistant.client.data.model.server.events.PlayerAddedEvent
 import io.music_assistant.client.data.model.server.events.PlayerRemovedEvent
 import io.music_assistant.client.data.model.server.events.PlayerUpdatedEvent
+import io.music_assistant.client.data.model.server.events.QueueAddedEvent
 import io.music_assistant.client.data.model.server.events.QueueItemsUpdatedEvent
 import io.music_assistant.client.data.model.server.events.QueueTimeUpdatedEvent
 import io.music_assistant.client.data.model.server.events.QueueUpdatedEvent
@@ -66,6 +67,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
@@ -177,7 +179,43 @@ class MainDataSource(
             .map { it.data.any { data -> data.queueInfo?.currentItem != null } }
             .stateIn(this, SharingStarted.Eagerly, false)
 
-    private val _selectedPlayerId = MutableStateFlow<String?>(null)
+    /**
+     * Persisted user choice. Restored from settings on startup and written
+     * only by [selectPlayer]. The CarPlay scope-override writes
+     * [_ephemeralPlayerId] instead so it can disappear cleanly on
+     * disconnect.
+     */
+    private val _userSelectedPlayerId =
+        MutableStateFlow(settings.lastSelectedPlayerId.value)
+
+    /**
+     * Scope-specific override that wins over the user choice while non-null.
+     * CarPlay sets this to force local sendspin while connected; phone-mode
+     * resumes the user's pre-CarPlay player on disconnect by clearing it.
+     */
+    private val _ephemeralPlayerId = MutableStateFlow<String?>(null)
+
+    /**
+     * Effective selection consumed by the rest of the data source and UI.
+     * Derived from the current player list and the two writable selection
+     * flows via [resolveSelectedPlayerId].
+     */
+    private val _selectedPlayerId: StateFlow<String?> =
+        combine(
+            _playersData,
+            _userSelectedPlayerId,
+            _ephemeralPlayerId,
+        ) { playersDataState, user, ephemeral ->
+            val visibleIds = (playersDataState as? DataState.Data)
+                ?.data?.map { it.playerId }
+                .orEmpty()
+            resolveSelectedPlayerId(
+                visiblePlayerIds = visibleIds,
+                userChoice = user,
+                ephemeral = ephemeral,
+            )
+        }.stateIn(this, SharingStarted.Eagerly, settings.lastSelectedPlayerId.value)
+
     val selectedPlayerIndex = combine(_playersData, _selectedPlayerId) { listState, selectedId ->
         selectedId?.let { id ->
             (listState as? DataState.Data)?.data?.indexOfFirst { it.playerId == id }
@@ -530,23 +568,15 @@ class MainDataSource(
             }
         }
         launch {
-            var wasLocalPlayerInList = false
-            playersData.mapNotNull { (it as? DataState.Data)?.data }.collect { playersList ->
-                // Auto-select first player if no player is selected
-                if (playersList.isNotEmpty() &&
-                    playersList.none { data -> data.playerId == _selectedPlayerId.value }
-                ) {
-                    _selectedPlayerId.update { playersList.getOrNull(0)?.playerId }
-                }
-                // When local player first appears at first position, select it
-                val localId = settings.sendspinClientId.value
-                if (playersList.firstOrNull()?.playerId == localId && !wasLocalPlayerInList) {
-                    _selectedPlayerId.update { localId }
-                }
-                wasLocalPlayerInList = playersList.any { it.playerId == localId }
-                // Don't call updatePlayersAndQueues() here - it creates a reactive loop!
-                // Updates are triggered by sessionState changes and API events.
-            }
+            // Persist user-driven selection so it survives app restarts and
+            // CarPlay disconnects. Only [selectPlayer] writes the upstream
+            // flow, so this captures explicit picks. Nulls are filtered out
+            // because clearing the persisted value isn't a product
+            // requirement and rarely the user's intent.
+            _userSelectedPlayerId
+                .filterNotNull()
+                .distinctUntilChanged()
+                .collect { settings.setLastSelectedPlayerId(it) }
         }
         launch {
             selectedPlayerIndex.filterNotNull().collect { index ->
@@ -577,20 +607,56 @@ class MainDataSource(
                 }
             }
         }
-        // Keep Now Playing (iOS Control Center / Lock Screen) in sync with local player state.
-        // Runs every ~500 ms driven by the position calculation loop above.
+        // Keep Now Playing (iOS Control Center / Lock Screen) in sync with local player
+        // state. The source flow combines `localPlayer` (raw repo, has track metadata)
+        // with `_queueInfos` (interpolated elapsedTime, refreshed every ~500 ms by the
+        // position calculation loop above). `localPlayer` alone only re-emits when the
+        // *server* sends a queue update — during quiet windows iOS would extrapolate
+        // forward from a stale `(elapsed, timestamp)` base and the bar would drift past
+        // the track end. And when a queue event arrives with `elapsed_time = null`
+        // (which MA does mid-pause-transition), passing the raw value through with a
+        // `?: 0.0` default would visibly reset the bar to zero. Using the position
+        // tracker's `calculateCurrentPosition()` value (already written into
+        // `_queueInfos` by the calc loop) sidesteps both: the tracker only resets its
+        // `basePosition` when the server explicitly sends a non-null elapsed, so null
+        // events leave it alone; and the bar advances smoothly during quiet windows.
         launch {
-            localPlayer.collect { playerData ->
+            combine(
+                localPlayer,
+                _queueInfos,
+            ) { local, queues ->
+                val pd = local ?: return@combine null
+                val localPlayerId = settings.sendspinClientId.value
+                val tracked = queues.find {
+                    it.id == pd.player.queueId || it.id == localPlayerId
+                }?.elapsedTime
+                if (tracked != null && pd.queue is DataState.Data) {
+                    pd.copy(
+                        queue = DataState.Data(
+                            pd.queue.data.copy(
+                                info = pd.queue.data.info.copy(elapsedTime = tracked),
+                            ),
+                        ),
+                    )
+                } else {
+                    pd
+                }
+            }.collect { playerData ->
                 val track = playerData?.queueInfo?.currentItem?.track
                 val serverUrl = apiClient.serverBaseUrl.value
                 if (track != null) {
+                    // Pass `duration` and `elapsedTime` through as nullables. The iOS
+                    // adapter merges into the existing `MPNowPlayingInfoCenter` dict,
+                    // so a null here means "leave that field alone" rather than "set
+                    // it to 0" — preserves iOS's last-known good value across transient
+                    // gaps in server data.
                     mediaPlayerController.updateNowPlaying(
                         title = track.title,
                         artist = track.subtitle,
                         album = track.parentName,
                         artworkUrl = track.imageInfo?.url(serverUrl),
-                        duration = track.duration ?: 0.0,
-                        elapsedTime = playerData.queueInfo.elapsedTime ?: 0.0,
+                        duration = track.duration,
+                        elapsedTime = playerData.queueInfo.elapsedTime,
                         playbackRate = if (playerData.player.isPlaying) 1.0 else 0.0,
                     )
                 } else {
@@ -915,7 +981,23 @@ class MainDataSource(
             .getOrNull()?.resultAs<List<DspConfigPreset>>() ?: emptyList()
 
     fun selectPlayer(player: Player) {
-        _selectedPlayerId.update { player.id }
+        // User-driven selection (UI player picker). Writes through
+        // [_userSelectedPlayerId] so the choice persists; the persistence
+        // launch in [init] mirrors it into [SettingsRepository] for the next
+        // app launch.
+        _userSelectedPlayerId.update { player.id }
+    }
+
+    /**
+     * Scope-specific override (currently CarPlay) that wins over the user's
+     * persisted choice while non-null. Pass `null` to clear and let
+     * [selectPlayer] / persisted state win again. Does NOT persist — the
+     * override is intentionally session-scoped, so a user who picked a
+     * non-local player on the phone still gets that player back when they
+     * exit CarPlay.
+     */
+    fun setEphemeralPlayerSelection(playerId: String?) {
+        _ephemeralPlayerId.update { playerId }
     }
 
     fun playerAction(playerId: String, action: PlayerAction) {
@@ -1314,8 +1396,78 @@ class MainDataSource(
                             }
                         }
 
+                        is QueueAddedEvent -> {
+                            // Server announces a queue (typically when a new
+                            // player connects and MA registers its queue).
+                            // Payload is a full QueueInfo including
+                            // current_item; the staleness gate still applies
+                            // for the rare re-add-after-add case, but on the
+                            // first sighting `existing == null` so it's a
+                            // straight upsert.
+                            val data = event.queue()
+                            val existing = _queueInfos.value.find { it.id == data.id }
+                            if (QueueInfo.isStaleReplay(incoming = data, existing = existing)) {
+                                log.d {
+                                    "Dropping stale QueueAdded for ${data.id}: " +
+                                        "${data.elapsedTimeLastUpdated} < " +
+                                        "${existing?.elapsedTimeLastUpdated}"
+                                }
+                                return@collect
+                            }
+                            Logger.i("Queue added $data")
+
+                            val localPlayerId = settings.sendspinClientId.value
+                            if (data.id == localPlayerId ||
+                                (_serverPlayers.value as? DataState.Data)?.data
+                                    ?.find { it.id == localPlayerId }?.queueId == data.id
+                            ) {
+                                localPlayerRepository.onServerQueueUpdate(data)
+                            }
+
+                            data.elapsedTime?.let { elapsed ->
+                                val player =
+                                    (_serverPlayers.value as? DataState.Data)?.data?.find { it.queueId == data.id }
+                                _positionTrackers.update { trackers ->
+                                    trackers + (
+                                        data.id to PositionTracker(
+                                        queueId = data.id,
+                                        basePosition = elapsed,
+                                        baseTimestamp = currentTimeMillis(),
+                                        isPlaying = player?.isPlaying ?: false,
+                                        duration = data.currentItem?.track?.duration,
+                                    )
+                                    )
+                                }
+                            }
+
+                            // Upsert: replace if present, append if new.
+                            _queueInfos.update { value ->
+                                if (value.any { it.id == data.id }) {
+                                    value.map { if (it.id == data.id) data else it }
+                                } else {
+                                    value + data
+                                }
+                            }
+                        }
+
                         is QueueUpdatedEvent -> {
                             val data = event.queue()
+                            // Stale-event gate: see [QueueInfo.isStaleReplay]. The
+                            // MA server occasionally replays queue events that
+                            // predate fresher state we already received (observed
+                            // around Siri "next track" handoffs and rapid queue
+                            // mutations). Without this guard, a stale replay
+                            // clobbers the position tracker — the playhead visibly
+                            // snaps backward, or the prior track briefly reappears.
+                            val existing = _queueInfos.value.find { it.id == data.id }
+                            if (QueueInfo.isStaleReplay(incoming = data, existing = existing)) {
+                                log.d {
+                                    "Dropping stale QueueUpdated for ${data.id}: " +
+                                        "${data.elapsedTimeLastUpdated} < " +
+                                        "${existing?.elapsedTimeLastUpdated}"
+                                }
+                                return@collect
+                            }
                             Logger.i("Queue updated $data")
 
                             // Forward to local player repository if this is the local player's queue
@@ -1353,6 +1505,20 @@ class MainDataSource(
 
                         is QueueItemsUpdatedEvent -> {
                             val data = event.queue()
+                            // Same staleness gate as QueueUpdatedEvent (see
+                            // [QueueInfo.isStaleReplay]): items can change without
+                            // the playhead advancing (e.g. queue reorder), but a
+                            // same-id event with an older `elapsedTimeLastUpdated`
+                            // is almost certainly a replay.
+                            val existing = _queueInfos.value.find { it.id == data.id }
+                            if (QueueInfo.isStaleReplay(incoming = data, existing = existing)) {
+                                log.d {
+                                    "Dropping stale QueueItemsUpdated for ${data.id}: " +
+                                        "${data.elapsedTimeLastUpdated} < " +
+                                        "${existing?.elapsedTimeLastUpdated}"
+                                }
+                                return@collect
+                            }
                             _queueInfos.update { value ->
                                 value.map {
                                     if (it.id == data.id) data else it
@@ -1364,6 +1530,13 @@ class MainDataSource(
                         }
 
                         is QueueTimeUpdatedEvent -> {
+                            // NOT staleness-gated. The event payload is just
+                            // `(objectId, elapsed: Double)` with no server-side
+                            // `last_updated` timestamp, so we have nothing to compare
+                            // against. We rely on in-order WebSocket delivery (TCP
+                            // sequencing within a single transport session) to keep
+                            // these monotonic. If we ever introduce parallel
+                            // transports or out-of-order delivery, revisit this.
                             val oldQueue = _queueInfos.value.find { it.id == event.objectId }
                             // Update position tracker
                             event.objectId?.let { queueId ->
@@ -1663,7 +1836,32 @@ class MainDataSource(
         supervisorJob.cancel()
     }
 
-    private companion object {
-        const val MAX_SENDSPIN_RETRIES = 5
+    companion object {
+        private const val MAX_SENDSPIN_RETRIES = 5
+
+        /**
+         * Resolves the effective selected player from the current state.
+         * Pure function; re-evaluates on every input change.
+         *
+         * Resolution order:
+         *  1. [ephemeral] — scope-specific override (CarPlay) wins
+         *     regardless of visibility.
+         *  2. [userChoice] if it appears in [visiblePlayerIds] — persisted
+         *     explicit pick.
+         *  3. First visible player — fallback when no user choice or when
+         *     the user's choice is offline.
+         *  4. [userChoice] as a last resort — preserves the persisted value
+         *     while the player list is loading or empty so the UI holds
+         *     steady across the gap.
+         */
+        internal fun resolveSelectedPlayerId(
+            visiblePlayerIds: List<String>,
+            userChoice: String?,
+            ephemeral: String?,
+        ): String? {
+            if (ephemeral != null) return ephemeral
+            if (userChoice != null && userChoice in visiblePlayerIds) return userChoice
+            return visiblePlayerIds.firstOrNull() ?: userChoice
+        }
     }
 }

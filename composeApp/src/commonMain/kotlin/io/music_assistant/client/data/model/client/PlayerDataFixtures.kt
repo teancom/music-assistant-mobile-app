@@ -44,6 +44,8 @@ object PlayerDataFixtures {
                         shuffleEnabled = false,
                         repeatMode = RepeatMode.OFF,
                         elapsedTime = 100.0,
+                        elapsedTimeLastUpdated = 0.0,
+                        currentIndex = null,
                         currentItem = null,
                     ),
                     items = DataState.NoData(),
