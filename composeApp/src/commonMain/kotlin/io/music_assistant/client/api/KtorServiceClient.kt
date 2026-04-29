@@ -115,7 +115,7 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
      */
     override fun forceWebRTCReconnect() {
         val currentState = _sessionState.value as? SessionState.Connected.WebRTC ?: return
-        logger.i { "Forcing WebRTC reconnect for fresh sendspin channel" }
+        logger.w { "Forcing WebRTC reconnect for fresh sendspin channel" }
 
         // `connectionData` is carried verbatim so `Reconnecting.WebRTC` keeps the
         // current `user` for UI display during the reconnect window. The reauth-
@@ -140,20 +140,32 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
     override fun onAppBackground() {
         isInBackground = true
         backgroundedAt = currentTimeMillis()
-        logger.i { "App backgrounded" }
+        logger.w { "App backgrounded (state=${stateLabel(_sessionState.value)})" }
     }
 
     /**
      * Called when an external consumer (Android Auto / CarPlay) becomes active.
+     *
+     * The reconnect branch only fires when state is `Disconnected.Backgrounded`
+     * with stored connection info; any other state is left to the existing
+     * transport-retry / app-foreground path. The "no-op" branch is logged at
+     * `.w` so a Round-3-style smoke-test can distinguish "hook fired, took the
+     * recovery path" from "hook fired, current state didn't qualify so we did
+     * nothing" — the latter being a known limitation worth diagnosing post-hoc.
      */
     override fun onExternalConsumerActive() {
         hasActiveExternalConsumer = true
-        logger.i { "External consumer active" }
+        val state = _sessionState.value
+        logger.w { "External consumer active (state=${stateLabel(state)})" }
 
-        if (_sessionState.value is SessionState.Disconnected.Backgrounded) {
-            val savedInfo = backgroundedConnectionInfo ?: return
+        if (state is SessionState.Disconnected.Backgrounded) {
+            val savedInfo = backgroundedConnectionInfo
+            if (savedInfo == null) {
+                logger.w { "External consumer active: state=Backgrounded but no savedInfo, no reconnect" }
+                return
+            }
             backgroundedConnectionInfo = null
-            logger.i { "Reconnecting for external consumer (was backgrounded)" }
+            logger.w { "External consumer active: reconnecting (was backgrounded)" }
             when (savedInfo) {
                 is BackgroundedConnectionInfo.Direct -> {
                     val connInfo = settings.connectionInfo.value ?: savedInfo.connectionInfo
@@ -164,6 +176,8 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
                     connectWebRTC(savedInfo.remoteId)
                 }
             }
+        } else {
+            logger.w { "External consumer active: state=${stateLabel(state)} not Backgrounded, no reconnect kicked" }
         }
     }
 
@@ -172,7 +186,7 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
      */
     override fun onExternalConsumerInactive() {
         hasActiveExternalConsumer = false
-        logger.i { "External consumer inactive" }
+        logger.w { "External consumer inactive (state=${stateLabel(_sessionState.value)})" }
     }
 
     /**
@@ -180,7 +194,7 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
      */
     override fun onPlaybackActive() {
         hasActivePlayback = true
-        logger.i { "Playback active" }
+        logger.w { "Playback active (state=${stateLabel(_sessionState.value)})" }
     }
 
     /**
@@ -188,20 +202,30 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
      */
     override fun onPlaybackInactive() {
         hasActivePlayback = false
-        logger.i { "Playback inactive" }
+        logger.w { "Playback inactive (state=${stateLabel(_sessionState.value)})" }
     }
 
     /**
      * Called when the app returns to the foreground.
+     *
+     * The reconnect branch only fires when there's saved `backgroundedConnectionInfo`
+     * (i.e. we transitioned through `Backgrounded` cleanly). Foregrounding into
+     * a `Disconnected.Error` state — which happens when the transport hard-failed
+     * mid-flight (e.g. cellular handoff before the `Backgrounded` transition
+     * could record info) — falls through to the probe path, which itself only
+     * acts on `Connected`. The "no recovery taken" outcome is logged so we can
+     * tell from a log archive whether a stuck CarPlay session is sitting on
+     * an Error state we never tried to recover.
      */
     override fun onAppForeground() {
         isInBackground = false
-        logger.i { "App foregrounded" }
+        val state = _sessionState.value
+        logger.w { "App foregrounded (state=${stateLabel(state)})" }
 
         val savedInfo = backgroundedConnectionInfo
         if (savedInfo != null) {
             backgroundedConnectionInfo = null
-            logger.i { "Reconnecting after foreground (was backgrounded)" }
+            logger.w { "App foregrounded: reconnecting (was backgrounded)" }
             when (savedInfo) {
                 is BackgroundedConnectionInfo.Direct -> {
                     val connInfo = settings.connectionInfo.value ?: savedInfo.connectionInfo
@@ -218,10 +242,34 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
         // Connection appears alive — probe it if we've been in background long enough
         // for a half-open TCP zombie to form.
         val elapsed = currentTimeMillis() - backgroundedAt
-        if (elapsed > STALE_CONNECTION_THRESHOLD_MS && _sessionState.value is SessionState.Connected) {
-            logger.i { "Probing connection after ${elapsed}ms in background" }
+        if (elapsed > STALE_CONNECTION_THRESHOLD_MS && state is SessionState.Connected) {
+            logger.w { "App foregrounded: probing connection after ${elapsed}ms in background" }
             transport?.verifyConnection()
+        } else {
+            logger.w {
+                "App foregrounded: no recovery taken (state=${stateLabel(state)}, " +
+                    "elapsed=${elapsed}ms, savedInfo=null)"
+            }
         }
+    }
+
+    /**
+     * Compact one-token label for a [SessionState], suitable for log tagging.
+     * Avoids dumping the full state's `toString` (which would include connection
+     * info / user data not appropriate for a `.default`-persisted log line) and
+     * instead returns a single discriminator we can grep for.
+     */
+    private fun stateLabel(state: SessionState): String = when (state) {
+        is SessionState.Connected.Direct -> "Connected.Direct(${state.dataConnectionState::class.simpleName})"
+        is SessionState.Connected.WebRTC -> "Connected.WebRTC(${state.dataConnectionState::class.simpleName})"
+        is SessionState.Reconnecting.Direct -> "Reconnecting.Direct(attempt=${state.attempt})"
+        is SessionState.Reconnecting.WebRTC -> "Reconnecting.WebRTC(attempt=${state.attempt})"
+        SessionState.Disconnected.Initial -> "Disconnected.Initial"
+        SessionState.Disconnected.NoServerData -> "Disconnected.NoServerData"
+        SessionState.Disconnected.Backgrounded -> "Disconnected.Backgrounded"
+        SessionState.Disconnected.ByUser -> "Disconnected.ByUser"
+        is SessionState.Disconnected.Error -> "Disconnected.Error"
+        SessionState.Connecting -> "Connecting"
     }
 
     private val rpcEngine = RpcEngine {
@@ -234,6 +282,16 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
     }
 
     init {
+        // Canonical readiness-flip log. CarPlay's `observeReadiness` ticks on
+        // exactly this signal — every CarPlay UI recovery is gated on it
+        // moving false→true after a transport bounce. Logging the upward and
+        // downward edges at `.w` lets us correlate a stuck "Disconnected —
+        // reconnecting…" affordance with the actual flow value.
+        launch {
+            isReadyForCommands.collect { ready ->
+                logger.w { "isReadyForCommands=$ready" }
+            }
+        }
         launch {
             _sessionState.collect { state ->
                 when (state) {
@@ -358,6 +416,11 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
                                 preserved
                             }
                             _sessionState.update { createConnected(emitData) }
+                            logger.w {
+                                "Transport→Connected (wasReconnecting=$wasReconnecting, " +
+                                    "needsReauthOnReconnect=$needsReauthOnReconnect, " +
+                                    "dcs=${emitData.dataConnectionState::class.simpleName})"
+                            }
                             if (wasReconnecting) {
                                 onReconnected()
                             } else {
@@ -370,6 +433,7 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
                                 backgroundedConnectionInfo = backgroundInfo()
                                 transport.disconnect()
                                 _sessionState.update { SessionState.Disconnected.Backgrounded }
+                                logger.w { "Transport→Reconnecting while backgrounded → Disconnected.Backgrounded" }
                                 return@collect
                             }
                             val preserved =
@@ -381,15 +445,18 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
                                     preserved,
                                 )
                             }
+                            logger.w { "Transport→Reconnecting (attempt=${transportState.attempt})" }
                         }
 
                         is TransportState.Failed -> {
                             _sessionState.update { SessionState.Disconnected.Error(transportState.error) }
+                            logger.w { "Transport→Failed → Disconnected.Error: ${transportState.error?.message}" }
                         }
 
                         TransportState.Disconnected -> {
                             if (_sessionState.value !is SessionState.Disconnected) {
                                 _sessionState.update { SessionState.Disconnected.ByUser }
+                                logger.w { "Transport→Disconnected → Disconnected.ByUser" }
                             }
                         }
 
@@ -446,7 +513,7 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
             onReconnected = {
                 // Re-auth is owned by AuthenticationManager (driven by the
                 // `needsReauthOnReconnect = true` gate above); nothing to do here.
-                logger.i { "Direct reconnection successful — awaiting AuthenticationManager re-auth" }
+                logger.w { "Direct reconnection successful — awaiting AuthenticationManager re-auth" }
             },
             needsReauthOnReconnect = true,
             // serverInfo stays populated: Direct WS has no `server/hello`-before-`client/auth`
@@ -491,7 +558,7 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
             onReconnected = {
                 // Re-auth is owned by AuthenticationManager (driven by the
                 // `needsReauthOnReconnect = true` gate above); nothing to do here.
-                logger.i { "WebRTC reconnection successful — awaiting AuthenticationManager re-auth" }
+                logger.w { "WebRTC reconnection successful — awaiting AuthenticationManager re-auth" }
             },
             needsReauthOnReconnect = true,
             // serverInfo cleared: WebRTC gateway races data channel `on_message`
@@ -511,7 +578,7 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
             if (newState is SessionState.Disconnected.Backgrounded &&
                 (!isInBackground || hasActiveExternalConsumer || hasActivePlayback)
             ) {
-                logger.i { "Backgrounded disconnect aborted — app already foregrounded" }
+                logger.w { "Backgrounded disconnect aborted — app already foregrounded" }
                 return@launch
             }
 

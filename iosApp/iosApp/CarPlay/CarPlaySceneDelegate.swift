@@ -1,6 +1,16 @@
 import Foundation
 import CarPlay
 import ComposeApp
+import os.log
+
+/// `.default` is the lowest OSLog level reliably persisted to disk across
+/// `log archive` / sysdiagnose captures — `.info` and `.debug` are stored in
+/// memory only and roll out of the ring buffer well before the user grabs a
+/// log archive after a CarPlay session. Keep these at `.default` for the same
+/// reason `KmpHelper` and `KtorServiceClient` log at `log.w` (Kermit Warn →
+/// OSLog `.default`): so the diagnostic ladder survives the round trip from
+/// car to laptop.
+private let cpLog = OSLog(subsystem: "io.music-assistant.client", category: "CarPlay")
 
 class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
 
@@ -29,7 +39,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
 
     func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene, didConnect interfaceController: CPInterfaceController) {
         self.interfaceController = interfaceController
-        print("CP: Connected to CarPlay")
+        os_log("CP: didConnect", log: cpLog, type: .default)
         KmpHelper.shared.onExternalConsumerActive()
         // While CarPlay is connected, force the local sendspin player as the
         // ephemeral selection. Doesn't persist — phone-side player choice
@@ -62,7 +72,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
         // Clear the ephemeral CarPlay player override so the user's persisted
         // phone-side choice wins again.
         KmpHelper.shared.clearCarPlayPlayerSelection()
-        print("CP: Disconnected from CarPlay")
+        os_log("CP: didDisconnect", log: cpLog, type: .default)
     }
 
     // MARK: - Readiness handling
@@ -74,7 +84,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     private func handleReadinessChange(_ ready: Bool) {
         let wasReady = isReady
         isReady = ready
-        guard interfaceController != nil else { return }
+        os_log("CP: handleReadinessChange wasReady=%{public}@ ready=%{public}@",
+               log: cpLog, type: .default,
+               String(wasReady), String(ready))
+        guard interfaceController != nil else {
+            os_log("CP: handleReadinessChange ignored — no interfaceController",
+                   log: cpLog, type: .default)
+            return
+        }
 
         if !wasReady && ready {
             // false → true: re-fire the homepage recommendations fetch in
@@ -90,7 +107,13 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
         guard
             let template = libraryTemplate,
             let browseSection = libraryBrowseSection
-        else { return }
+        else {
+            os_log("CP: refreshLibraryOnReconnect skipped — template/section nil",
+                   log: cpLog, type: .default)
+            return
+        }
+        os_log("CP: refreshLibraryOnReconnect firing loadRecommendations",
+               log: cpLog, type: .default)
         loadRecommendations(for: template, browseSection: browseSection)
     }
 
