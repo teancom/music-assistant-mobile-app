@@ -16,8 +16,13 @@ data class QueueInfo(
      * older value than the one currently stored for this [id] is a server replay
      * and is dropped. Optimistic UI writes bump this to client wall clock so a
      * subsequent stale server event can't clobber the optimistic state.
+     *
+     * Nullable to handle the (currently theoretical) case where the server
+     * omits the field. A `null` on either side disables the staleness gate
+     * for that comparison so a missing stamp can never silently filter out
+     * legitimate updates. See [Companion.isStaleReplay].
      */
-    val elapsedTimeLastUpdated: Double,
+    val elapsedTimeLastUpdated: Double?,
     /**
      * Index into the queue's items list of the currently-playing item. Not used
      * by the staleness gate; carried through for downstream UI consumers that
@@ -43,16 +48,24 @@ data class QueueInfo(
          * before it can clobber [existing] state. The comparison is per-queue
          * (different ids never compare) and on `elapsedTimeLastUpdated` only —
          * `elapsedTime` is legitimately null mid-pause-transition, whereas the
-         * "last updated" stamp is always non-null and monotonic on a single
-         * transport session.
+         * "last updated" stamp is what we use as the monotonic signal.
          *
-         * Returns false when there is no existing state for this queue (every
-         * first event is fresh), when ids differ (unrelated queues), or when
-         * the incoming timestamp is at least as recent as existing.
+         * Returns false when:
+         *  - there is no existing state for this queue (every first event is fresh);
+         *  - ids differ (unrelated queues);
+         *  - either side's `elapsedTimeLastUpdated` is `null` — a missing stamp
+         *    on either end disables the gate rather than silently dropping a
+         *    legitimate update. The MA server emits the field on every queue
+         *    payload today, so a `null` should never appear in practice; the
+         *    short-circuit exists so a future server omission can't invert the
+         *    gate and silently filter every subsequent update;
+         *  - the incoming timestamp is at least as recent as existing.
          */
-        fun isStaleReplay(incoming: QueueInfo, existing: QueueInfo?): Boolean =
-            existing != null &&
-                existing.id == incoming.id &&
-                incoming.elapsedTimeLastUpdated < existing.elapsedTimeLastUpdated
+        fun isStaleReplay(incoming: QueueInfo, existing: QueueInfo?): Boolean {
+            if (existing == null || existing.id != incoming.id) return false
+            val incomingStamp = incoming.elapsedTimeLastUpdated ?: return false
+            val existingStamp = existing.elapsedTimeLastUpdated ?: return false
+            return incomingStamp < existingStamp
+        }
     }
 }

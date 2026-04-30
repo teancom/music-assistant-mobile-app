@@ -122,6 +122,9 @@ class MainDataSource(
 
     private val _positionTrackers = MutableStateFlow<Map<String, PositionTracker>>(emptyMap())
 
+    /** Latch for [logClockSkewIfFirstEvent]; cleared on disconnect by [clearAllData]. */
+    private var clockSkewLogged: Boolean = false
+
     private val _players =
         combine(_serverPlayers, settings.playersSorting) { playersState, sortedIds ->
             when (playersState) {
@@ -607,60 +610,110 @@ class MainDataSource(
                 }
             }
         }
-        // Keep Now Playing (iOS Control Center / Lock Screen) in sync with local player
-        // state. The source flow combines `localPlayer` (raw repo, has track metadata)
-        // with `_queueInfos` (interpolated elapsedTime, refreshed every ~500 ms by the
-        // position calculation loop above). `localPlayer` alone only re-emits when the
-        // *server* sends a queue update — during quiet windows iOS would extrapolate
-        // forward from a stale `(elapsed, timestamp)` base and the bar would drift past
-        // the track end. And when a queue event arrives with `elapsed_time = null`
-        // (which MA does mid-pause-transition), passing the raw value through with a
-        // `?: 0.0` default would visibly reset the bar to zero. Using the position
-        // tracker's `calculateCurrentPosition()` value (already written into
-        // `_queueInfos` by the calc loop) sidesteps both: the tracker only resets its
-        // `basePosition` when the server explicitly sends a non-null elapsed, so null
-        // events leave it alone; and the bar advances smoothly during quiet windows.
+        // Keep Now Playing (iOS Control Center / Lock Screen) in sync with the
+        // local player. iOS interpolates the playback bar internally from the
+        // `(elapsed, timestamp, rate)` triple on every `setNowPlayingInfo`
+        // call; per Apple's guidance the right pattern is one anchor write
+        // per server event, plus track/rate transitions, and let iOS take
+        // it from there. So we drive this off `localPlayer` — which re-emits
+        // on track change, play/pause, and server queue event — and dedupe
+        // via [NowPlayingSnapshot.sameDictWriteWouldBe] so sub-second
+        // position jitter doesn't cause a write per tick. Mid-pause
+        // `elapsed_time = null` events flow through as `null` and the iOS
+        // adapter's skip-on-nil semantics preserve the previous anchor.
         launch {
-            combine(
-                localPlayer,
-                _queueInfos,
-            ) { local, queues ->
-                val pd = local ?: return@combine null
-                val localPlayerId = settings.sendspinClientId.value
-                val tracked = queues.find {
-                    it.id == pd.player.queueId || it.id == localPlayerId
-                }?.elapsedTime
-                if (tracked != null && pd.queue is DataState.Data) {
-                    pd.copy(
-                        queue = DataState.Data(
-                            pd.queue.data.copy(
-                                info = pd.queue.data.info.copy(elapsedTime = tracked),
-                            ),
-                        ),
-                    )
-                } else {
-                    pd
+            localPlayer
+                .map { pd ->
+                    val track = pd?.queueInfo?.currentItem?.track
+                    if (track == null) {
+                        NowPlayingSnapshot.Cleared
+                    } else {
+                        NowPlayingSnapshot.Active(
+                            title = track.title,
+                            artist = track.subtitle,
+                            album = track.parentName,
+                            artworkUrl = track.imageInfo?.url(apiClient.serverBaseUrl.value),
+                            duration = track.duration,
+                            elapsedTime = pd.queueInfo?.elapsedTime,
+                            isPlaying = pd.player.isPlaying,
+                        )
+                    }
                 }
-            }.collect { playerData ->
-                val track = playerData?.queueInfo?.currentItem?.track
-                val serverUrl = apiClient.serverBaseUrl.value
-                if (track != null) {
-                    // Pass `duration` and `elapsedTime` through as nullables. The iOS
-                    // adapter merges into the existing `MPNowPlayingInfoCenter` dict,
-                    // so a null here means "leave that field alone" rather than "set
-                    // it to 0" — preserves iOS's last-known good value across transient
-                    // gaps in server data.
-                    mediaPlayerController.updateNowPlaying(
-                        title = track.title,
-                        artist = track.subtitle,
-                        album = track.parentName,
-                        artworkUrl = track.imageInfo?.url(serverUrl),
-                        duration = track.duration,
-                        elapsedTime = playerData.queueInfo.elapsedTime,
-                        playbackRate = if (playerData.player.isPlaying) 1.0 else 0.0,
-                    )
-                } else {
-                    mediaPlayerController.clearNowPlaying()
+                .distinctUntilChanged { a, b -> NowPlayingSnapshot.sameDictWriteWouldBe(a, b) }
+                .collect { snapshot ->
+                    when (snapshot) {
+                        NowPlayingSnapshot.Cleared -> mediaPlayerController.clearNowPlaying()
+                        is NowPlayingSnapshot.Active -> mediaPlayerController.updateNowPlaying(
+                            title = snapshot.title,
+                            artist = snapshot.artist,
+                            album = snapshot.album,
+                            artworkUrl = snapshot.artworkUrl,
+                            duration = snapshot.duration,
+                            elapsedTime = snapshot.elapsedTime,
+                            playbackRate = if (snapshot.isPlaying) 1.0 else 0.0,
+                        )
+                    }
+                }
+        }
+    }
+
+    /**
+     * Captures the fields a single emission would push to iOS's Now Playing
+     * dict — [Active] when the local player has a track, [Cleared] when it
+     * doesn't. Paired with [Companion.sameDictWriteWouldBe] as a
+     * [distinctUntilChanged] key so the flow only emits once per visible
+     * anchor change (new track, pause/play, real elapsed jump).
+     */
+    internal sealed interface NowPlayingSnapshot {
+        data object Cleared : NowPlayingSnapshot
+        data class Active(
+            val title: String?,
+            val artist: String?,
+            val album: String?,
+            val artworkUrl: String?,
+            val duration: Double?,
+            val elapsedTime: Double?,
+            val isPlaying: Boolean,
+        ) : NowPlayingSnapshot
+
+        companion object {
+            /**
+             * Threshold (seconds) below which two `elapsed` values are treated
+             * as the same anchor: iOS's own interpolator covers sub-second
+             * drift from `(elapsed, timestamp, rate)`, so writing a fresh
+             * value within this window is a no-op the user can't see.
+             *
+             * 2 s is comfortably wider than typical position-tracker jitter
+             * (we tick at 500 ms with ±50 ms of dispatch noise) and tighter
+             * than any user-visible seek.
+             */
+            internal const val ELAPSED_ANCHOR_EPSILON_S = 2.0
+
+            /**
+             * Returns `true` when [a] and [b] would produce indistinguishable
+             * `MPNowPlayingInfoCenter` dict writes — i.e. emitting [b] after
+             * [a] would not visibly change the lock screen / CarPlay bar.
+             *
+             * Most fields compare by value equality. `elapsedTime` is the
+             * exception: small drifts (within [ELAPSED_ANCHOR_EPSILON_S]) are
+             * treated as equal because iOS is already interpolating from the
+             * last anchor. Crossing the threshold (e.g. a server-side seek,
+             * a reconnect re-anchoring with a wildly different value) emits.
+             */
+            fun sameDictWriteWouldBe(a: NowPlayingSnapshot, b: NowPlayingSnapshot): Boolean {
+                if (a !is Active || b !is Active) return a === b
+                if (a.title != b.title) return false
+                if (a.artist != b.artist) return false
+                if (a.album != b.album) return false
+                if (a.artworkUrl != b.artworkUrl) return false
+                if (a.duration != b.duration) return false
+                if (a.isPlaying != b.isPlaying) return false
+                val ae = a.elapsedTime
+                val be = b.elapsedTime
+                return when {
+                    ae == null && be == null -> true
+                    ae == null || be == null -> false
+                    else -> kotlin.math.abs(ae - be) < ELAPSED_ANCHOR_EPSILON_S
                 }
             }
         }
@@ -750,8 +803,31 @@ class MainDataSource(
         _serverPlayers.update { DataState.NoData() }
         _queueInfos.update { emptyList() }
         _positionTrackers.update { emptyMap() }
+        clockSkewLogged = false
         localPlayerRepository.clearState()
         // Note: _providersIcons deliberately NOT cleared (static data)
+    }
+
+    /**
+     * One-shot clock-skew log. Called on the first server queue event with a
+     * non-null `elapsedTimeLastUpdated`. Captures the delta between the
+     * server's wall clock and ours so the optimistic-bump assumption (that
+     * the two are roughly NTP-synced) is observable post-hoc — a multi-minute
+     * skew would silently invert the staleness gate's intent.
+     *
+     * Logged at `.w` so it survives in OSLog archives. No remediation here;
+     * the goal is to make the skew diagnosable from a sysdiagnose.
+     */
+    private fun logClockSkewIfFirstEvent(serverElapsedTimeLastUpdated: Double) {
+        if (clockSkewLogged) return
+        clockSkewLogged = true
+        val clientNow = currentTimeMillis() / 1000.0
+        val deltaSeconds = clientNow - serverElapsedTimeLastUpdated
+        log.w {
+            "Clock skew (first server queue event): clientNow=$clientNow, " +
+                "serverEltLastUpd=$serverElapsedTimeLastUpdated, " +
+                "delta=${deltaSeconds}s (positive = client ahead of server)"
+        }
     }
 
     /**
@@ -998,6 +1074,43 @@ class MainDataSource(
      */
     fun setEphemeralPlayerSelection(playerId: String?) {
         _ephemeralPlayerId.update { playerId }
+    }
+
+    /**
+     * Returns the freshest `QueueInfo` we currently have for [queueId].
+     * Consults [_queueInfos] (server-event store) for any queue and, when
+     * [queueId] refers to the local player, also
+     * [LocalPlayerRepository.localPlayerData] so the gate sees its
+     * optimistic-bump stamp without needing a write-through. The two stores
+     * are read at call time, so a concurrent optimistic mutation can't
+     * arrive after the gate has already chosen a stale value to compare
+     * against.
+     */
+    private fun freshestExisting(queueId: String): QueueInfo? {
+        val fromQueueInfos = _queueInfos.value.find { it.id == queueId }
+        val fromLocalRepo = run {
+            val localId = settings.sendspinClientId.value
+            val localQueueId = (_serverPlayers.value as? DataState.Data)
+                ?.data?.find { it.id == localId }?.queueId
+            if (queueId != localId && queueId != localQueueId) return@run null
+            (localPlayerRepository.localPlayerData.value?.queue as? DataState.Data)
+                ?.data?.info
+        }
+        if (fromQueueInfos == null) return fromLocalRepo
+        if (fromLocalRepo == null) return fromQueueInfos
+        // Both present — take the freshest stamp. Null stamps lose to any
+        // non-null stamp (a missing stamp is "we don't know," not "we're
+        // ahead"), so the comparison defaults to whichever has the real
+        // monotonic signal.
+        val a = fromQueueInfos.elapsedTimeLastUpdated
+        val b = fromLocalRepo.elapsedTimeLastUpdated
+        return when {
+            a == null && b == null -> fromQueueInfos
+            a == null -> fromLocalRepo
+            b == null -> fromQueueInfos
+            a >= b -> fromQueueInfos
+            else -> fromLocalRepo
+        }
     }
 
     fun playerAction(playerId: String, action: PlayerAction) {
@@ -1405,7 +1518,8 @@ class MainDataSource(
                             // first sighting `existing == null` so it's a
                             // straight upsert.
                             val data = event.queue()
-                            val existing = _queueInfos.value.find { it.id == data.id }
+                            data.elapsedTimeLastUpdated?.let(::logClockSkewIfFirstEvent)
+                            val existing = freshestExisting(data.id)
                             if (QueueInfo.isStaleReplay(incoming = data, existing = existing)) {
                                 log.d {
                                     "Dropping stale QueueAdded for ${data.id}: " +
@@ -1452,6 +1566,7 @@ class MainDataSource(
 
                         is QueueUpdatedEvent -> {
                             val data = event.queue()
+                            data.elapsedTimeLastUpdated?.let(::logClockSkewIfFirstEvent)
                             // Stale-event gate: see [QueueInfo.isStaleReplay]. The
                             // MA server occasionally replays queue events that
                             // predate fresher state we already received (observed
@@ -1459,7 +1574,7 @@ class MainDataSource(
                             // mutations). Without this guard, a stale replay
                             // clobbers the position tracker — the playhead visibly
                             // snaps backward, or the prior track briefly reappears.
-                            val existing = _queueInfos.value.find { it.id == data.id }
+                            val existing = freshestExisting(data.id)
                             if (QueueInfo.isStaleReplay(incoming = data, existing = existing)) {
                                 log.d {
                                     "Dropping stale QueueUpdated for ${data.id}: " +
@@ -1510,7 +1625,7 @@ class MainDataSource(
                             // the playhead advancing (e.g. queue reorder), but a
                             // same-id event with an older `elapsedTimeLastUpdated`
                             // is almost certainly a replay.
-                            val existing = _queueInfos.value.find { it.id == data.id }
+                            val existing = freshestExisting(data.id)
                             if (QueueInfo.isStaleReplay(incoming = data, existing = existing)) {
                                 log.d {
                                     "Dropping stale QueueItemsUpdated for ${data.id}: " +
@@ -1836,7 +1951,7 @@ class MainDataSource(
         supervisorJob.cancel()
     }
 
-    companion object {
+    internal companion object {
         private const val MAX_SENDSPIN_RETRIES = 5
 
         /**

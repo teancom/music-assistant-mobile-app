@@ -545,8 +545,8 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
 
     private func pushAlbumsForArtist(_ artist: AppMediaItem.Artist) {
         pushDrilldown(
-            title: "Albums by \(artist.name)",
-            emptyText: "No albums for \(artist.name)"
+            title: "Albums by \(artist.title)",
+            emptyText: "No albums for \(artist.title)"
         ) { completion in
             CarPlayContentManager.shared.fetchAlbumsForArtist(artist, completion: completion)
         }
@@ -554,7 +554,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
 
     private func pushTracksForAlbum(_ album: AppMediaItem.Album) {
         pushDrilldown(
-            title: album.name,
+            title: album.title,
             emptyText: "No tracks in this album"
         ) { completion in
             CarPlayContentManager.shared.fetchTracksForAlbum(album, completion: completion)
@@ -563,7 +563,7 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
 
     private func pushTracksForPlaylist(_ playlist: AppMediaItem.Playlist) {
         pushDrilldown(
-            title: playlist.name,
+            title: playlist.title,
             emptyText: "No tracks in this playlist"
         ) { completion in
             CarPlayContentManager.shared.fetchTracksForPlaylist(playlist, completion: completion)

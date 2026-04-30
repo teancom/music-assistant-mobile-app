@@ -258,10 +258,14 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
      * Avoids dumping the full state's `toString` (which would include connection
      * info / user data not appropriate for a `.default`-persisted log line) and
      * instead returns a single discriminator we can grep for.
+     *
+     * The literal strings are the grep targets we run against `log archive`
+     * captures from the field, so they must remain stable across renames of
+     * the underlying state classes.
      */
     private fun stateLabel(state: SessionState): String = when (state) {
-        is SessionState.Connected.Direct -> "Connected.Direct(${state.dataConnectionState::class.simpleName})"
-        is SessionState.Connected.WebRTC -> "Connected.WebRTC(${state.dataConnectionState::class.simpleName})"
+        is SessionState.Connected.Direct -> "Connected.Direct(${dcsLabel(state.dataConnectionState)})"
+        is SessionState.Connected.WebRTC -> "Connected.WebRTC(${dcsLabel(state.dataConnectionState)})"
         is SessionState.Reconnecting.Direct -> "Reconnecting.Direct(attempt=${state.attempt})"
         is SessionState.Reconnecting.WebRTC -> "Reconnecting.WebRTC(attempt=${state.attempt})"
         SessionState.Disconnected.Initial -> "Disconnected.Initial"
@@ -270,6 +274,16 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
         SessionState.Disconnected.ByUser -> "Disconnected.ByUser"
         is SessionState.Disconnected.Error -> "Disconnected.Error"
         SessionState.Connecting -> "Connecting"
+    }
+
+    /**
+     * Stable label for a [DataConnectionState] — see [stateLabel] for the
+     * rationale (search-target stability across class renames).
+     */
+    private fun dcsLabel(dcs: DataConnectionState): String = when (dcs) {
+        DataConnectionState.AwaitingServerInfo -> "AwaitingServerInfo"
+        is DataConnectionState.AwaitingAuth -> "AwaitingAuth"
+        DataConnectionState.Authenticated -> "Authenticated"
     }
 
     private val rpcEngine = RpcEngine {
@@ -419,7 +433,7 @@ class KtorServiceClient(private val settings: SettingsRepository) : ServiceClien
                             logger.w {
                                 "Transport→Connected (wasReconnecting=$wasReconnecting, " +
                                     "needsReauthOnReconnect=$needsReauthOnReconnect, " +
-                                    "dcs=${emitData.dataConnectionState::class.simpleName})"
+                                    "dcs=${dcsLabel(emitData.dataConnectionState)})"
                             }
                             if (wasReconnecting) {
                                 onReconnected()

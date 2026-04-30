@@ -27,9 +27,12 @@ private val log = Logger.withTag("KmpHelper")
 
 /**
  * Swift-friendly cancellation handle for coroutine subscriptions exposed by
- * [KmpHelper]. Kotlin's `fun interface` lowers to a plain closure-conforming
- * type on the K/N side, which Swift can hold and `cancel()` from any thread
- * without needing a coroutine context.
+ * [KmpHelper]. Lowers to an Objective-C-bridgeable class with a single
+ * `cancel()` method that Swift calls directly — there's no coroutine context
+ * required at the call site, so it's safe to invoke from any thread the
+ * subscriber happens to be on (CarPlay scene-delegate teardown, dealloc,
+ * etc.). The implementation is a `fun interface` so a `{ job.cancel() }`
+ * lambda is sufficient on the Kotlin side.
  */
 fun interface Cancellable { fun cancel() }
 

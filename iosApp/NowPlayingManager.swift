@@ -108,7 +108,16 @@ class NowPlayingManager {
         let newIdentifier = contentIdentifier(
             title: title, artist: artist, album: album, duration: duration
         )
-        let isNewTrack = (title != currentTitle || artist != currentArtist)
+        // New-track detection has to mirror what `contentIdentifier` keys on,
+        // otherwise the lock-screen artwork pins to whichever cover loaded
+        // first. Two tracks with the same title and artist on different albums
+        // (a single vs. the album cut, a remaster vs. the original) are
+        // legitimately different items and need a fresh artwork load.
+        let isNewTrack = (
+            title != currentTitle ||
+            artist != currentArtist ||
+            album != currentAlbum
+        )
 
         // If it's the same track, merge into the existing dict so nil-valued
         // fields preserve iOS's last-known state.
@@ -117,7 +126,8 @@ class NowPlayingManager {
                 title: title, artist: artist, album: album,
                 artwork: self.cachedArtwork,
                 duration: duration, elapsedTime: elapsedTime, playbackRate: playbackRate,
-                contentId: newIdentifier
+                contentId: newIdentifier,
+                isNewTrack: false
             )
             return
         }
@@ -158,7 +168,8 @@ class NowPlayingManager {
                 title: title, artist: artist, album: album,
                 artwork: nil,
                 duration: duration, elapsedTime: elapsedTime, playbackRate: playbackRate,
-                contentId: newIdentifier
+                contentId: newIdentifier,
+                isNewTrack: true
             )
             return
         }
@@ -182,7 +193,8 @@ class NowPlayingManager {
                     title: title, artist: artist, album: album,
                     artwork: artwork,
                     duration: duration, elapsedTime: elapsedTime, playbackRate: playbackRate,
-                    contentId: newIdentifier
+                    contentId: newIdentifier,
+                    isNewTrack: true
                 )
                 print("🎵 NowPlayingManager: Artwork loaded. Metadata updated.")
             }
@@ -196,9 +208,23 @@ class NowPlayingManager {
     }
 
     /// Merges new fields into the existing `MPNowPlayingInfoCenter.nowPlayingInfo`
-    /// dict. Nil-valued fields are skipped (preserving iOS's last-known value),
-    /// non-nil fields overwrite. The stable `contentId` is always set so iOS
-    /// doesn't auto-assign a fresh `ContentItemIdentifier` per call.
+    /// dict.
+    ///
+    /// When `isNewTrack` is `false` (same-track tick): nil-valued fields are
+    /// skipped (preserving iOS's last-known value) and non-nil fields overwrite.
+    /// This is the right semantics for position-tick / pause-rate updates where
+    /// upstream legitimately doesn't know elapsed.
+    ///
+    /// When `isNewTrack` is `true`: previous-track fields are explicitly cleared
+    /// before the merge — otherwise transitioning to a track that has, say, no
+    /// artwork URL would leave the previous track's cover pinned in the dict
+    /// because the skip-on-nil rule preserves it. The merge then writes whatever
+    /// values the caller has; missing values become absent rather than
+    /// previous-track holdovers.
+    ///
+    /// The stable `contentId` is always set so iOS doesn't auto-assign a fresh
+    /// `ContentItemIdentifier` per call (which would make `mediaremoted` fire
+    /// `PlaybackQueueInvalidation` on every position tick).
     private func applyMergedUpdate(
         title: String?,
         artist: String?,
@@ -207,10 +233,22 @@ class NowPlayingManager {
         duration: Double?,
         elapsedTime: Double?,
         playbackRate: Double,
-        contentId: String
+        contentId: String,
+        isNewTrack: Bool
     ) {
         DispatchQueue.main.async {
             var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+
+            if isNewTrack {
+                // Wipe previous-track holdovers so a missing field on the new
+                // track doesn't render as a pinned stale value.
+                info.removeValue(forKey: MPMediaItemPropertyTitle)
+                info.removeValue(forKey: MPMediaItemPropertyArtist)
+                info.removeValue(forKey: MPMediaItemPropertyAlbumTitle)
+                info.removeValue(forKey: MPMediaItemPropertyArtwork)
+                info.removeValue(forKey: MPMediaItemPropertyPlaybackDuration)
+                info.removeValue(forKey: MPNowPlayingInfoPropertyElapsedPlaybackTime)
+            }
 
             if let title = title { info[MPMediaItemPropertyTitle] = title }
             if let artist = artist { info[MPMediaItemPropertyArtist] = artist }

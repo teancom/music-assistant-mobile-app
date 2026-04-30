@@ -58,11 +58,15 @@ kotlin {
             .dir("iosApp/Frameworks/WebRTC.xcframework/$webrtcSlice")
             .asFile
             .absolutePath
-        iosTarget.binaries
-            .withType<org.jetbrains.kotlin.gradle.plugin.mpp.TestExecutable>()
-            .configureEach {
-                linkerOpts("-F", webrtcSliceDir, "-rpath", webrtcSliceDir)
-            }
+        listOf(
+            org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType.DEBUG,
+            org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType.RELEASE,
+        ).forEach { buildType ->
+            iosTarget.binaries.findTest(buildType)?.linkerOpts(
+                "-F", webrtcSliceDir,
+                "-rpath", webrtcSliceDir,
+            )
+        }
     }
 
     sourceSets {

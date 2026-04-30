@@ -20,7 +20,7 @@ import kotlin.test.assertTrue
 class QueueInfoStalenessTest {
     private fun queueInfoOf(
         id: String,
-        elapsedTimeLastUpdated: Double,
+        elapsedTimeLastUpdated: Double?,
         elapsedTime: Double? = elapsedTimeLastUpdated,
     ) = QueueInfo(
         id = id,
@@ -156,5 +156,45 @@ class QueueInfoStalenessTest {
         assertEquals(false, isStaleReplay(queueInfoOf("q", 0.0), null))
         assertEquals(false, isStaleReplay(queueInfoOf("q", 0.0), queueInfoOf("q", 0.0)))
         assertEquals(true, isStaleReplay(queueInfoOf("q", 0.0), queueInfoOf("q", 1.0)))
+    }
+
+    @Test
+    fun nullIncomingTimestampDisablesGate() {
+        // A `null` incoming stamp means "we have no monotonic signal." The gate
+        // must short-circuit to admit, so a future server build that omits the
+        // field can't silently drop a legitimate update.
+        val current = queueInfoOf("q1", 1000.0)
+        val malformed = queueInfoOf(id = "q1", elapsedTimeLastUpdated = null)
+
+        assertFalse(
+            isStaleReplay(incoming = malformed, existing = current),
+            "A null incoming timestamp must bypass the gate (admit), not be treated as 0.0",
+        )
+    }
+
+    @Test
+    fun nullExistingTimestampDisablesGate() {
+        // Symmetric case: if the existing entry was decoded from a malformed
+        // payload (no stamp), the next event with a real stamp must still be
+        // admitted — otherwise we'd be permanently locked out of updating
+        // that queue.
+        val malformedExisting = queueInfoOf(id = "q1", elapsedTimeLastUpdated = null)
+        val incoming = queueInfoOf("q1", 1000.0)
+
+        assertFalse(
+            isStaleReplay(incoming = incoming, existing = malformedExisting),
+            "A null existing timestamp must bypass the gate (admit) — never permanently lock out updates",
+        )
+    }
+
+    @Test
+    fun bothNullTimestampsAdmit() {
+        val malformedCurrent = queueInfoOf(id = "q1", elapsedTimeLastUpdated = null)
+        val malformedIncoming = queueInfoOf(id = "q1", elapsedTimeLastUpdated = null)
+
+        assertFalse(
+            isStaleReplay(incoming = malformedIncoming, existing = malformedCurrent),
+            "When neither side has a stamp, the gate is fully disabled — admit",
+        )
     }
 }
