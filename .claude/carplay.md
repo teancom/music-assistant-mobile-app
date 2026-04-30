@@ -31,14 +31,15 @@ Item-tap dispatch is type-aware on the Browse → Category path:
 | `Artist` | Push drilldown of albums for that artist (`fetchAlbumsByArtist`). |
 | `Album` | Push drilldown of tracks on that album (`fetchTracksByAlbum`). |
 | `Playlist` | Push drilldown of tracks in that playlist (`fetchTracksByPlaylist`). |
-| `Track` / `RadioStation` / `Podcast` / `Audiobook` / `PodcastEpisode` | Play immediately and push `CPNowPlayingTemplate.shared`. |
+| `Track` / `RadioStation` / `Podcast` / `Audiobook` / `PodcastEpisode` | Play immediately, then `popToRootTemplate` and push `CPNowPlayingTemplate.shared` via `playAndShowNowPlaying()`. |
 
 The recommendation row at the Library root deliberately retains "tap to play" for every item type — recommendations are a curated "play this now" carousel, not a drilldown surface.
 
-Leaf-item tap path: `CarPlayContentManager.playItem()` → `KmpHelper.playMediaItem()` → `CPNowPlayingTemplate.shared` is pushed → `NowPlayingManager` updates `MPNowPlayingInfoCenter` for artwork/metadata/remote commands.
+Leaf-item tap path: `CarPlayContentManager.playItem()` → `KmpHelper.playMediaItem()` → `playAndShowNowPlaying()` (pops to Library root, pushes `CPNowPlayingTemplate.shared`) → `NowPlayingManager` updates `MPNowPlayingInfoCenter` for artwork/metadata/remote commands.
 
 ### Template constraints (iOS 18+)
 
+- **Template stack max depth = 5** (root included). Pushing a 6th template throws `NSGenericException("Application exceeded the hierarchy depth limit")` and crashes the app — confirmed in round-3 smoke test, `Library → Browse → Artists → AlbumsByArtist → TracksByAlbum → NowPlaying` is a 6-deep stack. Leaf-item plays therefore go through `playAndShowNowPlaying()`, which `popToRootTemplate` first so the resulting stack is `[Library, NowPlaying]` (depth 2). Mirrors how Apple Music / Spotify / YouTube Music collapse their stack on a play action; the user loses the drilldown breadcrumb but CarPlay's pinned Now Playing banner means re-entering Now Playing later is a single tap from anywhere.
 - `CPTabBarTemplate` only accepts `CPListTemplate` and `CPGridTemplate` — **not** `CPSearchTemplate`.
 - `CPSearchTemplate` cannot be pushed onto the navigation stack either.
 - Pushable templates: `CPListTemplate`, `CPGridTemplate`, `CPNowPlayingTemplate`, `CPAlertTemplate`, `CPActionSheetTemplate`, `CPVoiceControlTemplate`.
@@ -58,14 +59,23 @@ Connectivity-restore: the `false → true` edge in `handleReadinessChange` re-fi
 
 Subscriptions are torn down before state cleanup in `didDisconnectInterfaceController` so callbacks can't race a nil `interfaceController`.
 
-### Disconnected affordance
+### Disconnected and empty-state affordances
 
-`KmpHelper` fetchers return `List<…>?` where `nil = round-trip exceeded `FETCH_TIMEOUT_MS` (or otherwise failed)` and an empty list = "the server answered with nothing." Swift renders these distinctly:
+`KmpHelper` fetchers return `List<…>?` where `nil = round-trip exceeded `FETCH_TIMEOUT_MS` (or otherwise failed)` and an empty list = "the server answered with nothing." Swift renders these distinctly via two helpers in `CarPlaySceneDelegate`:
 
-- **`nil`** → swap in a single `CPListItem` with text "Disconnected — reconnecting…" and the `wifi.exclamationmark` SF Symbol. Tap is a no-op (`item.handler = nil`). Used by the Library recommendations area, `pushCategoryTemplate`, and every drilldown push (`pushAlbumsForArtist` / `pushTracksForAlbum` / `pushTracksForPlaylist`, all routed through the shared `pushDrilldown` helper).
-- **`[]`** → empty-state row ("No recommendations" on the home; default empty section on category lists).
+- **`nil`** → `disconnectedRow()` returns a single non-tappable `CPListItem` with text "Disconnected — reconnecting…" and the `wifi.exclamationmark` SF Symbol. Used by the Library recommendations area, `pushCategoryTemplate`, and every drilldown push (`pushAlbumsForArtist` / `pushTracksForAlbum` / `pushTracksForPlaylist`, all routed through the shared `pushDrilldown` helper).
+- **`[]`** → `emptyStateSection(text:)` returns a single non-tappable row with caller-supplied context-appropriate text:
+  - Library: "No recommendations"
+  - `pushCategoryTemplate`: "No \(title.lowercased())" (e.g. "No artists")
+  - `pushDrilldown` callers pass an explicit `emptyText:` — "No tracks in this album", "No albums for \(artist.name)", "No tracks in this playlist". Empty drilldowns happen when an album's tracks aren't all in the local library (e.g. a Bandcamp-only reissue with mixed-provider tracks); without this row the user sees a blank screen and can't tell whether the request worked.
 
-The disconnected row is intentionally identical across all three surfaces so users get consistent feedback. `handleReadinessChange` recovers the Library root automatically; deeper templates self-heal on re-entry.
+Both helpers live as `private func` on `CarPlaySceneDelegate`; the disconnected row is intentionally identical across all surfaces. `handleReadinessChange` recovers the Library root automatically; deeper templates self-heal on re-entry.
+
+#### Recommendation-fetch race
+
+`setupTemplates()` fires `loadRecommendations` synchronously at didConnect, even when the transport is mid-reconnect and `isReadyForCommands` is still false. That first call hangs until its 5s timeout. `handleReadinessChange` fires a *second* `loadRecommendations` as soon as readiness flips true, and that one typically completes well under the first one's timeout. The completions then race — and because the first one resolves last with a nil result, it would overwrite the real folder data the user already saw with the disconnected affordance.
+
+`recommendationsFetchGen: Int` on the scene delegate guards against this. Each `loadRecommendations` call increments it, captures its own `myGen`, and bails in the completion handler if the gen has been bumped since. Dropped completions log `loadRecommendations gen=N superseded` so the race is visible in OSLog if it ever recurs.
 
 ### Initial Now Playing push
 
@@ -252,7 +262,7 @@ Returned by every `observe*` subscription. A Kotlin `fun interface` lowers to a 
 **A new drilldown:**
 1. Add `fetch<Foo>By<Container>()` to `KmpHelper.kt` mirroring `fetchAlbumsByArtist` — `withTimeoutOrNull` wrapper, returns `List<AppMediaItem>?`, filtered to the expected subtype.
 2. Add a `fetch<Foo>For<Container>` bridge in `CarPlayContentManager.swift` that maps the Kotlin items to `[CPListItem]?`.
-3. Add a `push<Foo>For<Container>` helper in `CarPlaySceneDelegate.swift` that calls `pushDrilldown(title:fetcher:)`. The `pushDrilldown` helper handles the loading-template push, the tap-handler attachment, and the nil-result disconnected affordance.
+3. Add a `push<Foo>For<Container>` helper in `CarPlaySceneDelegate.swift` that calls `pushDrilldown(title:emptyText:fetcher:)` with a context-appropriate `emptyText` (e.g. "No tracks in this album"). The `pushDrilldown` helper handles the loading-template push, tap-handler attachment, the empty-list affordance, and the nil-result disconnected affordance.
 4. Wire it into `handleItemSelection`'s type switch.
 
 **A new Siri intent:**

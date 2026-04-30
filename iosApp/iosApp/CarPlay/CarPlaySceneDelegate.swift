@@ -35,6 +35,20 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     // Cancelled either on first push or on disconnect.
     private var initialPushSubscription: Cancellable?
 
+    /// Monotonic id for in-flight Library recommendation fetches.
+    ///
+    /// `setupTemplates()` fires `loadRecommendations` synchronously at didConnect
+    /// even when `isReadyForCommands` is still false; on a transport bounce that
+    /// fetch hangs until its 5s timeout. Meanwhile `handleReadinessChange`
+    /// fires a *second* `loadRecommendations` as soon as readiness flips true,
+    /// and that call typically completes well before the first one's timeout
+    /// expires. The two completions then race — and because the first one
+    /// resolves last with a nil result, it overwrites the real folder data
+    /// the user already saw with a "Disconnected — reconnecting…" affordance.
+    /// This counter lets each call capture its generation and bail in the
+    /// completion if a newer call has been started in the meantime.
+    private var recommendationsFetchGen: Int = 0
+
     // MARK: - CPTemplateApplicationSceneDelegate
 
     func templateApplicationScene(_ templateApplicationScene: CPTemplateApplicationScene, didConnect interfaceController: CPInterfaceController) {
@@ -281,8 +295,23 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     // MARK: - Data Loading Helpers
 
     private func loadRecommendations(for template: CPListTemplate, browseSection: CPListSection) {
+        recommendationsFetchGen += 1
+        let myGen = recommendationsFetchGen
+        os_log("CP: loadRecommendations gen=%{public}d", log: cpLog, type: .default, myGen)
         CarPlayContentManager.shared.fetchRecommendationFolders { [weak self] (folders: [AppMediaItem.RecommendationFolder]?) in
             guard let self = self else { return }
+            // Drop completions from superseded calls so a slow first attempt
+            // (fired before auth at didConnect) can't overwrite a faster
+            // second attempt (fired by `refreshLibraryOnReconnect` once
+            // readiness flipped). Without this, the user sees the real
+            // folder list flash up briefly and then get clobbered by the
+            // earlier call's "Disconnected" affordance when its 5s timeout
+            // finally expires.
+            guard myGen == self.recommendationsFetchGen else {
+                os_log("CP: loadRecommendations gen=%{public}d superseded, dropping result",
+                       log: cpLog, type: .default, myGen)
+                return
+            }
 
             // nil means the fetch timed out (transport down or unhealthy).
             // Show a disconnected affordance — `handleReadinessChange`
@@ -290,25 +319,18 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
             // user recovers automatically without having to back out and
             // re-enter.
             guard let folders = folders else {
-                let disconnectedItem = CPListItem(
-                    text: "Disconnected — reconnecting…",
-                    detailText: nil,
-                    image: UIImage(systemName: "wifi.exclamationmark")
-                )
-                disconnectedItem.handler = nil
-                let disconnectedSection = CPListSection(
-                    items: [disconnectedItem],
-                    header: nil,
-                    sectionIndexTitle: nil
-                )
-                template.updateSections([browseSection, disconnectedSection])
+                template.updateSections([
+                    browseSection,
+                    CPListSection(items: [self.disconnectedRow()], header: nil, sectionIndexTitle: nil),
+                ])
                 return
             }
 
             if folders.isEmpty {
-                let emptyItem = CPListItem(text: "No recommendations", detailText: nil)
-                let emptySection = CPListSection(items: [emptyItem], header: nil, sectionIndexTitle: nil)
-                template.updateSections([browseSection, emptySection])
+                template.updateSections([
+                    browseSection,
+                    self.emptyStateSection(text: "No recommendations"),
+                ])
                 return
             }
 
@@ -427,16 +449,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
         fetcher { [weak self] items in
             guard let self = self else { return }
             if let items = items {
-                self.attachHandlers(to: items)
-                template.updateSections([CPListSection(items: items)])
+                if items.isEmpty {
+                    template.updateSections([emptyStateSection(text: "No \(title.lowercased())")])
+                } else {
+                    self.attachHandlers(to: items)
+                    template.updateSections([CPListSection(items: items)])
+                }
             } else {
-                let disconnectedItem = CPListItem(
-                    text: "Disconnected — reconnecting…",
-                    detailText: nil,
-                    image: UIImage(systemName: "wifi.exclamationmark")
-                )
-                disconnectedItem.handler = nil
-                template.updateSections([CPListSection(items: [disconnectedItem])])
+                template.updateSections([CPListSection(items: [disconnectedRow()])])
             }
         }
     }
@@ -482,7 +502,35 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
             // Track / RadioStation / Podcast / Audiobook / PodcastEpisode —
             // leaf-level items play immediately.
             CarPlayContentManager.shared.playItem(mediaItem)
-            self.interfaceController?.pushTemplate(CPNowPlayingTemplate.shared, animated: true, completion: nil)
+            playAndShowNowPlaying()
+        }
+    }
+
+    /// Replaces a deep drilldown stack with `[Library, NowPlaying]` before
+    /// presenting Now Playing.
+    ///
+    /// CarPlay caps the template stack at 5 entries (root included). Browse →
+    /// Category → Artist → AlbumsByArtist → TracksByAlbum already fills 5; a
+    /// naive `pushTemplate(CPNowPlayingTemplate.shared)` from the leaf
+    /// throws `NSGenericException("Application exceeded the hierarchy depth
+    /// limit")` and crashes the app. The same depth crash is reproducible on
+    /// a fresh install — it's a hard CarPlay invariant, not an app-state bug.
+    ///
+    /// Apple Music / Spotify / YouTube Music all collapse the stack on a
+    /// play action for the same reason; the Now Playing banner that CarPlay
+    /// pins to every template means the user can always re-enter Now Playing
+    /// from anywhere they navigate to next, so the lost breadcrumb is the
+    /// accepted trade-off.
+    private func playAndShowNowPlaying() {
+        guard let interfaceController = interfaceController else { return }
+        os_log("CP: playAndShowNowPlaying — popToRoot then push NowPlaying",
+               log: cpLog, type: .default)
+        interfaceController.popToRootTemplate(animated: false) { _, _ in
+            interfaceController.pushTemplate(
+                CPNowPlayingTemplate.shared,
+                animated: true,
+                completion: nil
+            )
         }
     }
 
@@ -496,19 +544,28 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     // disconnected UI; for now we use a generic "Couldn't load" message.)
 
     private func pushAlbumsForArtist(_ artist: AppMediaItem.Artist) {
-        pushDrilldown(title: "Albums by \(artist.name)") { completion in
+        pushDrilldown(
+            title: "Albums by \(artist.name)",
+            emptyText: "No albums for \(artist.name)"
+        ) { completion in
             CarPlayContentManager.shared.fetchAlbumsForArtist(artist, completion: completion)
         }
     }
 
     private func pushTracksForAlbum(_ album: AppMediaItem.Album) {
-        pushDrilldown(title: album.name) { completion in
+        pushDrilldown(
+            title: album.name,
+            emptyText: "No tracks in this album"
+        ) { completion in
             CarPlayContentManager.shared.fetchTracksForAlbum(album, completion: completion)
         }
     }
 
     private func pushTracksForPlaylist(_ playlist: AppMediaItem.Playlist) {
-        pushDrilldown(title: playlist.name) { completion in
+        pushDrilldown(
+            title: playlist.name,
+            emptyText: "No tracks in this playlist"
+        ) { completion in
             CarPlayContentManager.shared.fetchTracksForPlaylist(playlist, completion: completion)
         }
     }
@@ -516,10 +573,14 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
     /// Common shape for drilldown pushes: synchronously pushes a loading
     /// template, fires `fetcher`, then either replaces the section with
     /// the result rows (handlers attached so child taps re-enter
-    /// `handleItemSelection`) or with a single disconnected row when the
-    /// fetcher reports nil.
+    /// `handleItemSelection`), with a context-appropriate empty-state row
+    /// when the fetcher reports an empty list (e.g. a Bandcamp-only album
+    /// reissue whose original-provider tracks aren't in the local library),
+    /// or with a single disconnected row when the fetcher reports nil
+    /// (timeout).
     private func pushDrilldown(
         title: String,
+        emptyText: String,
         fetcher: @escaping (@escaping ([CPListItem]?) -> Void) -> Void
     ) {
         let template = CPListTemplate(title: title, sections: [])
@@ -530,20 +591,45 @@ class CarPlaySceneDelegate: UIResponder, CPTemplateApplicationSceneDelegate {
         fetcher { [weak self] items in
             guard let self = self else { return }
             if let items = items {
-                self.attachHandlers(to: items)
-                template.updateSections([CPListSection(items: items)])
+                if items.isEmpty {
+                    template.updateSections([emptyStateSection(text: emptyText)])
+                } else {
+                    self.attachHandlers(to: items)
+                    template.updateSections([CPListSection(items: items)])
+                }
             } else {
                 // Same disconnected affordance as the homepage and
                 // category templates so users get consistent feedback.
-                let disconnectedItem = CPListItem(
-                    text: "Disconnected — reconnecting…",
-                    detailText: nil,
-                    image: UIImage(systemName: "wifi.exclamationmark")
-                )
-                disconnectedItem.handler = nil
-                template.updateSections([CPListSection(items: [disconnectedItem])])
+                template.updateSections([CPListSection(items: [disconnectedRow()])])
             }
         }
+    }
+
+    // MARK: - Shared affordance rows
+
+    /// A single non-tappable row used when a fetcher reported a successful
+    /// empty result. Distinct from `disconnectedRow()` so the user can tell
+    /// "the request worked but there's nothing to show" apart from
+    /// "we couldn't reach the server."
+    private func emptyStateSection(text: String) -> CPListSection {
+        let item = CPListItem(text: text, detailText: nil)
+        item.handler = nil
+        return CPListSection(items: [item], header: nil, sectionIndexTitle: nil)
+    }
+
+    /// A single non-tappable row used when a fetcher reported nil (timeout
+    /// from `withTimeoutOrNull` on the Kotlin side). Pairs with the
+    /// `handleReadinessChange`-driven re-fetch on the Library template so
+    /// users on the homepage recover automatically; for drilldown templates
+    /// the user must back out and re-enter to retry.
+    private func disconnectedRow() -> CPListItem {
+        let item = CPListItem(
+            text: "Disconnected — reconnecting…",
+            detailText: nil,
+            image: UIImage(systemName: "wifi.exclamationmark")
+        )
+        item.handler = nil
+        return item
     }
 }
 
