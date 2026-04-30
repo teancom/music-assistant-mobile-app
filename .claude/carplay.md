@@ -1,6 +1,6 @@
 # CarPlay & Siri Integration
 
-**Last reviewed:** 2026-04-29
+**Last reviewed:** 2026-04-30
 
 The iOS app exposes Music Assistant as both a CarPlay audio app and a Siri media destination. Both surfaces share the same KMP bridge (`KmpHelper`) for MA operations and a single `SiriIntentHandler` class for the three media-domain intents.
 
@@ -84,6 +84,23 @@ Both helpers live as `private func` on `CarPlaySceneDelegate`; the disconnected 
 Subscription is the right shape because `templateApplicationScene(_:didConnect:)` fires for every scene re-establishment (including engine-off → engine-on cycles), and the local-player value is cleared on the preceding backgrounded disconnect. A snapshot read at `didConnect` time always sees nothing; the right signal arrives a few seconds later when the data channel re-authenticates and the queue payload re-hydrates.
 
 Top-template identity check: if the user has navigated past the Library root (e.g. opened Browse → Artists), the push is suppressed — pushing Now Playing on top of an active drilldown would be jarring. Identity comparison against the weakly held `libraryTemplate` is the test.
+
+### Now Playing dict-write contract
+
+The CarPlay Now Playing bar (and lock-screen / Control Center on phone) renders from `MPNowPlayingInfoCenter.default().nowPlayingInfo`. iOS interpolates the playback bar internally from `(elapsed, timestamp, rate)` on every `setNowPlayingInfo` call, so the right pattern is **one anchor write per server event** plus track/rate transitions — writing the dict at our 500 ms position-tick cadence fights the system's interpolator. Two pieces enforce this:
+
+**Source flow** (`MainDataSource`, the `localPlayer.map { … }.distinctUntilChanged { … }.collect { … }` block): the snapshot is sourced **off `localPlayer` only**, not combined with `_queueInfos`. `localPlayer` re-emits on track change, play/pause, and server queue event — the events that actually move the iOS anchor. The internal `MainDataSource.NowPlayingSnapshot` sealed interface (`Active(title, artist, album, artworkUrl, duration, elapsedTime, isPlaying)` / `Cleared`) captures exactly the fields that would land in the dict, and `Companion.sameDictWriteWouldBe(a, b)` is the `distinctUntilChanged` key. Mid-pause `elapsed_time = null` events flow through as `null`; the iOS adapter's skip-on-nil semantics preserve the previous anchor.
+
+`ELAPSED_ANCHOR_EPSILON_S = 2.0`: sub-second `elapsedTime` drift within this window is treated as the same anchor (iOS is already interpolating from the last anchor; a write within the window is an invisible no-op). Crossing the threshold — server-side seek, reconnect re-anchoring with a wildly different value — emits.
+
+**iOS adapter** (`NowPlayingManager.applyMergedUpdate(... isNewTrack: Bool)`): merges into the existing dict.
+
+- New-track detection keys on title + artist + **album** to mirror `contentIdentifier` (single vs. album cut, remaster vs. original are legitimately different items needing fresh artwork).
+- `isNewTrack = true` → previous-track fields (`MPMediaItemPropertyTitle`, `Artist`, `AlbumTitle`, `Artwork`, `PlaybackDuration`, `MPNowPlayingInfoPropertyElapsedPlaybackTime`) are explicitly cleared from the dict before the merge. Without this, transitioning to a track with no artwork URL leaves the previous track's cover pinned via the same skip-on-nil rule.
+- `isNewTrack = false` → nil-valued fields are skipped (preserving iOS's last-known values), non-nil fields overwrite. This is the right semantics for position-tick / pause-rate updates where upstream legitimately doesn't know elapsed.
+- Stable `contentId` is always set so `mediaremoted` doesn't fire `PlaybackQueueInvalidation` per call.
+
+Tests: `composeApp/src/commonTest/kotlin/io/music_assistant/client/data/NowPlayingSnapshotDedupTest.kt` pins the dedup boundaries (identity, per-field sensitivity, sub-second elapsed dedup, threshold-boundary emit/dedup, null↔value re-anchor, `Cleared` transitions).
 
 ### CarPlay player override (ephemeral selection)
 

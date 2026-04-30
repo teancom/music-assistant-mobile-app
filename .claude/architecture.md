@@ -1,6 +1,6 @@
 # Architecture Patterns
 
-**Last reviewed:** 2026-04-29
+**Last reviewed:** 2026-04-30
 
 ## MVVM + Unidirectional Data Flow
 
@@ -112,19 +112,38 @@ Ungated server-event handlers can clobber fresher local state when the server re
 **Reference: queue events** in `QueueInfo` / `MainDataSource`:
 
 ```kotlin
-fun isStaleReplay(incoming: QueueInfo, existing: QueueInfo?): Boolean =
-    existing != null &&
-        existing.id == incoming.id &&
-        incoming.elapsedTimeLastUpdated < existing.elapsedTimeLastUpdated
+fun isStaleReplay(incoming: QueueInfo, existing: QueueInfo?): Boolean {
+    if (existing == null || existing.id != incoming.id) return false
+    val incomingStamp = incoming.elapsedTimeLastUpdated ?: return false
+    val existingStamp = existing.elapsedTimeLastUpdated ?: return false
+    return incomingStamp < existingStamp
+}
 ```
+
+`elapsedTimeLastUpdated` is **nullable** on both `ServerQueue` and `QueueInfo`. The MA server has historically always emitted the field (schema v30) but the gate must short-circuit to "admit" (`return false`) when either side is null — treating a missing stamp as a sentinel like `0.0` would compare as older than every real timestamp and silently filter every subsequent legitimate event, inverting the gate's intent.
 
 Wired into `MainDataSource.QueueAddedEvent` / `QueueUpdatedEvent` / `QueueItemsUpdatedEvent` handlers and `LocalPlayerRepository.onServerQueueUpdate`. `QueueTimeUpdatedEvent` is **intentionally not gated** because that payload has no server-side timestamp.
 
 `QueueAddedEvent` carries a full queue payload (the server fires it when a new player connects and MA registers its queue) and is the first queue signal the client receives for that id. The handler upserts into `_queueInfos` — replace if the id is already present, append if not — so a CarPlay-time local Sendspin connection populates Now Playing without waiting for a later mutation. `QueueUpdatedEvent` and `QueueItemsUpdatedEvent` only update existing entries; the upsert behavior is what makes `QueueAddedEvent` distinct.
 
+#### `freshestExisting(queueId)`: two-store gate read
+
+The three event handlers all resolve `existing` via `MainDataSource.freshestExisting(queueId)`, which consults two stores at call time:
+
+- `_queueInfos` — server-event store, per queue id.
+- `LocalPlayerRepository.localPlayerData` — per-local-player optimistic store, only consulted when `queueId` matches the local player id or its server-side queue id.
+
+The gate picks the freshest stamp from either store; null stamps lose to non-null stamps (a missing stamp is "we don't know," not "we're ahead"). Reading both stores at call time — rather than maintaining a write-through mirror — is what makes the gate race-safe: an optimistic mutation landing in `LocalPlayerRepository` between the gate check and the event-handler write is visible to the gate the instant it lands.
+
 Optimistic UI mutations (e.g. shuffle / repeat toggles in `LocalPlayerRepository.updateOptimisticQueueInfo`) bump `elapsedTimeLastUpdated` to client wall clock so a delayed server replay carrying the pre-toggle state is rejected by the same gate. Acceptable because the gate compares within a single transport session — no cross-session monotonicity is implied or required.
 
-Tests live in `composeApp/src/commonTest/kotlin/io/music_assistant/client/data/model/client/QueueInfoStalenessTest.kt` and `composeApp/src/commonTest/kotlin/io/music_assistant/client/api/EventTest.kt` (`decodesQueueAddedEvent` covers the parse path).
+#### Clock-skew diagnostic
+
+`MainDataSource.logClockSkewIfFirstEvent(serverElapsedTimeLastUpdated)` emits a one-shot OSLog `.w` line on the first server queue event with a non-null stamp, capturing `clientNow - serverElapsedTimeLastUpdated`. Latched by a private `clockSkewLogged: Boolean` and cleared on disconnect via `clearAllData()` so a reconnect re-arms it.
+
+The optimistic-bump strategy assumes the client and server are roughly NTP-synced — a multi-minute skew on a fresh-install device with a wrong system clock would silently invert the gate, because optimistic-bump stamps would land in the server's "future" or "past" depending on direction. There's no remediation here; the goal is to make the skew diagnosable from a sysdiagnose / `log archive` capture without needing a live repro.
+
+Tests live in `composeApp/src/commonTest/kotlin/io/music_assistant/client/data/model/client/QueueInfoStalenessTest.kt` (incl. null-stamp short-circuit cases on both sides) and `composeApp/src/commonTest/kotlin/io/music_assistant/client/api/EventTest.kt` (`decodesQueueAddedEvent` covers the parse path).
 
 ### Per-request lifecycle logging
 
@@ -136,6 +155,10 @@ Diagnostic-grade lifecycle markers on the request path so a hung fetch can be lo
 All eight markers log at `.w` (Kermit Warn → OSLog `.default`) on purpose. `.i` (info) and `.d` (debug) on iOS go to a memory-only ring buffer that rolls over within minutes; only `.default` and above persist to disk and survive in `log archive` / sysdiagnose captures taken after the fact. The diagnostic ladder is only useful if every rung is readable in the archive, so the lifecycle lines are pinned to the lowest level OSLog persists. The log volume is intentional — these are correlation-by-grep markers, not user-facing telemetry.
 
 `sendRequest` also installs `continuation.invokeOnCancellation { rpcEngine.removeCallback(messageId) }` so a never-arriving response cleans up the rpcEngine-side registration when the parent coroutine cancels (typically the caller's `withTimeoutOrNull`). The suspended coroutine is already cancellable via `suspendCancellableCoroutine`; the cancellation hook is what propagates that cancellation into rpcEngine so the orphaned callback doesn't outlive the request.
+
+#### Stable label convention for greppable state
+
+`KtorServiceClient.stateLabel(SessionState)` and `dcsLabel(DataConnectionState)` are the discriminators that get emitted alongside the lifecycle markers (e.g. `Transport→Connected (... dcs=Authenticated)`). They use **literal string discriminators** — not `::class.simpleName` — on purpose: the labels are the grep targets we run against archived `log archive` captures, so they must remain stable across renames of the underlying state classes. Refactoring `DataConnectionState.AwaitingAuth` to a different class name should not break a grep someone runs against a sysdiagnose collected from a previous build. Adding a new `SessionState` or `DataConnectionState` case requires adding a literal-string arm to the corresponding label function.
 
 ## Compose Guidelines
 
